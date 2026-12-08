@@ -190,6 +190,8 @@ pub struct CinderApp {
     screenshot_toast: bool,
     screenshot_privacy: bool,
     screenshot_lock: bool,
+    screenshot_idle: bool,
+    screenshot_idle_taps: u32,
     screenshot_lightbox: bool,
     screenshot_msg_info: bool,
     screenshot_dark: bool,
@@ -356,6 +358,13 @@ impl CinderApp {
             screenshot_lock: std::env::var("CINDER_SCREENSHOT_LOCK")
                 .map(|v| v == "1")
                 .unwrap_or(false),
+            screenshot_idle: std::env::var("CINDER_SCREENSHOT_IDLE")
+                .map(|v| v == "1")
+                .unwrap_or(false),
+            screenshot_idle_taps: std::env::var("CINDER_SCREENSHOT_IDLE_TAPS")
+                .ok()
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(0),
             screenshot_lightbox: std::env::var("CINDER_SCREENSHOT_LIGHTBOX")
                 .map(|v| v == "1")
                 .unwrap_or(false),
@@ -4476,7 +4485,10 @@ impl eframe::App for CinderApp {
             || self.call_state.active.is_some()
             || self.chat_state.voice_recorder.is_some()
             || self.lightbox_state.is_open();
-        if idle_dim_blocked || idle_dim_secs == 0 {
+        if self.screenshot_idle {
+            self.idle_dim_active = true;
+            self.idle_dim_taps = self.screenshot_idle_taps;
+        } else if idle_dim_blocked || idle_dim_secs == 0 {
             if self.idle_dim_active {
                 self.idle_dim_active = false;
                 self.idle_dim_taps = 0;

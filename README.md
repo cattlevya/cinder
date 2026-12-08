@@ -67,14 +67,18 @@
 
 Switch between **Charcoal Cat**, **Cinder Skull**, or **Off** under **Settings > Appearance**. Both mascots track mouse pointer movement, blink periodically, and react to clicks instead of acting as static stickers.
 
-When left unattended for your configured interval (**Settings > Appearance > Idle screen**), Cinder dims into a standby overlay (paused automatically during active calls, voice recording, open lightbox views, or App Lock). Click anywhere outside the mascot or press `Escape` to resume your workspace. If mascots are switched **Off**, standby displays `"Standby (click anywhere to resume)"`.
-
 ### Charcoal Cat
 
 - Clicking Charcoal Cat triggers a `0.55s` playful pounce.
 - Clicking the cat during standby keeps standby active while cycling through **Chill Lounge**, **Guard Peek**, and **Guitar Jam** poses and rotating quips: `"Standby (click cat to poke)"`, `"Meow! Still here."`, `"Purring in standby..."`, `"Poke again anytime."`, and `"Stretching paws..."`.
 
 ![Cinder Charcoal Cat mascot resting in an empty light mode chat pane](docs/screenshots/mascot-cat-empty.png)
+
+Charcoal Cat switches between four hand-inked charcoal poses across standby, clicks, App Lock, and active calls:
+
+| Chill Lounge | Guard Peek | Guitar Jam | Startled Jump |
+| :---: | :---: | :---: | :---: |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/cat_chill_dark.png" /><source media="(prefers-color-scheme: light)" srcset="docs/screenshots/cat_chill_light.png" /><img src="docs/screenshots/cat_chill_light.png" alt="Charcoal Cat Chill Lounge pose" width="88" /></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/cat_peek_dark.png" /><source media="(prefers-color-scheme: light)" srcset="docs/screenshots/cat_peek_light.png" /><img src="docs/screenshots/cat_peek_light.png" alt="Charcoal Cat Guard Peek pose" width="88" /></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/cat_guitar_dark.png" /><source media="(prefers-color-scheme: light)" srcset="docs/screenshots/cat_guitar_light.png" /><img src="docs/screenshots/cat_guitar_light.png" alt="Charcoal Cat Guitar Jam pose" width="88" /></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/cat_startled_dark.png" /><source media="(prefers-color-scheme: light)" srcset="docs/screenshots/cat_startled_light.png" /><img src="docs/screenshots/cat_startled_light.png" alt="Charcoal Cat Startled Jump pose" width="88" /></picture> |
 
 ### Cinder Skull
 
@@ -88,6 +92,19 @@ Cinder Skull swaps between four hand-inked sprites across standby, clicks, App L
 | Chill Lounge | Guard Peek | Guitar Jam | Startled Jump |
 | :---: | :---: | :---: | :---: |
 | <img src="assets/mascots/skull_chill.png" alt="Cinder Skull Chill Lounge artwork" width="88" /> | <img src="assets/mascots/skull_peek.png" alt="Cinder Skull Guard Peek artwork" width="88" /> | <img src="assets/mascots/skull_guitar.png" alt="Cinder Skull Guitar Jam artwork" width="88" /> | <img src="assets/mascots/skull_startled.png" alt="Cinder Skull Startled Jump artwork" width="88" /> |
+
+### Standby idle screen
+
+- Enters a dimmed standby overlay after your chosen idle timeout under **Settings > Appearance > Idle screen**.
+- Pauses automatically during active calls, voice recording, open lightbox views, or App Lock.
+- Clicking the centered mascot cycles **Chill Lounge**, **Guard Peek**, and **Guitar Jam** poses and rotates standby quips; clicking outside or pressing `Escape` resumes your workspace.
+- When mascots are switched **Off**, standby displays `"Standby (click anywhere to resume)"`.
+
+![Cinder Standby idle screen with Charcoal Cat mascot](docs/screenshots/mascot-standby-cat.png)
+
+In dark mode with **Cinder Skull** active, standby dims the workspace around the animated skull prompt:
+
+![Cinder Standby idle screen with Cinder Skull mascot](docs/screenshots/mascot-standby-skull.png)
 
 ## Custom bubble themes
 
