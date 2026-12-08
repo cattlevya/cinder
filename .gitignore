@@ -1,0 +1,13 @@
+target/
+data/
+dist/
+.tmp_*/
+re-artifacts/
+*.log
+*.pdb
+Cinder.exe
+Cinder.lnk
+assets/fonts/*.ttf
+assets/fonts/*.ttc
+Thumbs.db
+.DS_Store
