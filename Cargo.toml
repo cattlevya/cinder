@@ -1,11 +1,11 @@
 [package]
 name = "cinder"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "Cinder - Lightweight pure-native Rust WhatsApp Desktop client built with egui and whatsapp-rust"
 
 [dependencies]
-whatsapp-rust = { version = "0.8", features = ["voip"] }
+whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "3084b8a6b7bfe72301a6abc7b166e506dcb7d555", features = ["voip"] }
 opus = "0.4"
 # Pin rcgen to 0.14.10: rcgen 0.14.11 switched KeyPair::generate() to P-384,
 # which rtc-dtls =0.21.1 (pinned by whatsapp-rust 0.8.0) rejects with "Unsupported key_pair".

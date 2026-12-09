@@ -1,5 +1,5 @@
 #define MyAppName "Cinder"
-#define MyAppVersion "0.2.0"
+#define MyAppVersion "0.2.1"
 #define MyAppPublisher "cattlevya"
 #define MyAppURL "https://github.com/cattlevya/cinder"
 #define MyAppSupportURL "https://github.com/cattlevya/cinder/issues"
