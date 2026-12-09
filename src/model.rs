@@ -1,4 +1,4 @@
-use crate::prefs::{BubbleStyle, ThemeStyle};
+use crate::prefs::{BubbleStyle, NotificationSound, ThemeStyle};
 use chrono::{DateTime, Local, TimeZone};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -22,6 +22,23 @@ impl Default for NotifyTheme {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct NotifySoundConfig {
+    pub sound: NotificationSound,
+    pub custom_path: Option<PathBuf>,
+    pub volume: f32,
+}
+
+impl Default for NotifySoundConfig {
+    fn default() -> Self {
+        Self {
+            sound: NotificationSound::TriTone,
+            custom_path: None,
+            volume: 0.80,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct NotifyPolicy {
     pub muted: bool,
@@ -37,6 +54,19 @@ pub struct NotifyPolicy {
     pub chat_names: HashMap<String, String>,
     pub mention_names: HashMap<String, String>,
     pub theme: NotifyTheme,
+    pub sound: NotificationSound,
+    pub custom_sound_path: Option<PathBuf>,
+    pub sound_volume: f32,
+}
+
+impl NotifyPolicy {
+    pub fn sound_config(&self) -> NotifySoundConfig {
+        NotifySoundConfig {
+            sound: self.sound,
+            custom_path: self.custom_sound_path.clone(),
+            volume: self.sound_volume,
+        }
+    }
 }
 
 impl Default for NotifyPolicy {
@@ -55,6 +85,9 @@ impl Default for NotifyPolicy {
             chat_names: HashMap::new(),
             mention_names: HashMap::new(),
             theme: NotifyTheme::default(),
+            sound: NotificationSound::TriTone,
+            custom_sound_path: None,
+            sound_volume: 0.80,
         }
     }
 }
@@ -415,6 +448,224 @@ pub struct MessageReceipt {
     pub played_at: Option<i64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedContact {
+    pub display_name: String,
+    #[serde(default)]
+    pub phones: Vec<String>,
+    #[serde(default)]
+    pub wa_jid: Option<String>,
+    #[serde(default)]
+    pub vcard: String,
+}
+
+fn unfold_vcard_lines(vcard: &str) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for raw_line in vcard.replace("\r\n", "\n").split('\n') {
+        let line = raw_line.trim_end_matches('\r');
+        if (line.starts_with(' ') || line.starts_with('\t')) && !lines.is_empty() {
+            if let Some(last) = lines.last_mut() {
+                last.push_str(&line[1..]);
+            }
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    lines
+}
+
+fn unescape_vcard_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.peek().copied() {
+                Some('n' | 'N') => {
+                    chars.next();
+                    out.push(' ');
+                }
+                Some(next @ ('\\' | ',' | ';')) => {
+                    chars.next();
+                    out.push(next);
+                }
+                _ => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out.trim().to_string()
+}
+
+fn escape_vcard_value(raw: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+        .collect();
+    clean
+        .trim()
+        .replace('\\', "\\\\")
+        .replace(';', "\\;")
+        .replace(',', "\\,")
+}
+
+/// Parses a single vCard 2.1/3.0/4.0 block (including Apple/iOS `item1.TEL;waid=...`) into a [`SharedContact`].
+pub fn parse_vcard_contact(display_name: Option<&str>, vcard: &str) -> SharedContact {
+    let mut fn_name: Option<String> = None;
+    let mut n_name: Option<String> = None;
+    let mut phones: Vec<String> = Vec::new();
+    let mut wa_jid: Option<String> = None;
+
+    for line in unfold_vcard_lines(vcard) {
+        let Some((left, raw_val)) = line.split_once(':') else {
+            continue;
+        };
+        let mut parts = left.split(';');
+        let prop_raw = parts.next().unwrap_or("").trim();
+        let prop = prop_raw
+            .rsplit('.')
+            .next()
+            .unwrap_or(prop_raw)
+            .to_ascii_uppercase();
+
+        if prop == "FN" {
+            let v = unescape_vcard_value(raw_val);
+            if !v.is_empty() && fn_name.is_none() {
+                fn_name = Some(v);
+            }
+        } else if prop == "N" && n_name.is_none() {
+            let comps: Vec<String> = raw_val
+                .split(';')
+                .map(unescape_vcard_value)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !comps.is_empty() {
+                n_name = Some(comps.join(" "));
+            }
+        } else if prop == "TEL" {
+            for param in parts {
+                let p_trim = param.trim();
+                if let Some((k, v)) = p_trim.split_once('=')
+                    && k.trim().eq_ignore_ascii_case("WAID")
+                {
+                    let digits: String = v.chars().filter(|c| c.is_ascii_digit()).collect();
+                    if digits.len() >= 5 && wa_jid.is_none() {
+                        wa_jid = Some(format!("{digits}@s.whatsapp.net"));
+                    }
+                }
+            }
+            let tel = unescape_vcard_value(raw_val);
+            if !tel.is_empty() && !phones.iter().any(|existing| existing == &tel) {
+                phones.push(tel);
+            }
+        }
+    }
+
+    if wa_jid.is_none()
+        && let Some(first_phone) = phones.first()
+    {
+        let digits: String = first_phone.chars().filter(|c| c.is_ascii_digit()).collect();
+        if digits.len() >= 7 && !digits.starts_with('0') {
+            wa_jid = Some(format!("{digits}@s.whatsapp.net"));
+        }
+    }
+
+    let resolved_name = display_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or(fn_name)
+        .or(n_name)
+        .or_else(|| phones.first().cloned())
+        .unwrap_or_else(|| "Contact Card".to_string());
+
+    SharedContact {
+        display_name: resolved_name,
+        phones,
+        wa_jid,
+        vcard: vcard.to_string(),
+    }
+}
+
+/// Normalizes a phone string to WhatsApp `waid` digits, inferring local leading-`0` country code from `own_jid` when available.
+pub fn normalize_phone_digits_for_wa(phone: &str, own_jid: Option<&str>) -> String {
+    let digits: String = phone.chars().filter(|c| c.is_ascii_digit()).collect();
+    if let Some(rest) = digits.strip_prefix('0')
+        && !rest.is_empty()
+        && let Some(own) = own_jid
+    {
+        let own_digits: String = own
+            .split('@')
+            .next()
+            .unwrap_or("")
+            .chars()
+            .filter(|c| c.is_ascii_digit())
+            .collect();
+        const COUNTRY_CODES: &[&str] = &[
+            "62", "60", "65", "63", "66", "84", "81", "82", "86", "91", "44", "49", "33", "34",
+            "39", "61", "1",
+        ];
+        if let Some(cc) = COUNTRY_CODES
+            .iter()
+            .find(|&&code| own_digits.starts_with(code) && own_digits.len() > code.len() + 5)
+        {
+            return format!("{cc}{rest}");
+        }
+    }
+    digits
+}
+
+/// Builds a WhatsApp-compatible vCard 3.0 payload (`item1.TEL;waid=...`) and matching [`SharedContact`].
+pub fn build_whatsapp_vcard(
+    display_name: &str,
+    phone: &str,
+    own_jid: Option<&str>,
+) -> (String, SharedContact) {
+    let clean_name: String = display_name
+        .chars()
+        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_string();
+    let final_name = if clean_name.is_empty() {
+        "Contact Card".to_string()
+    } else {
+        clean_name
+    };
+    let clean_phone: String = phone
+        .chars()
+        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_string();
+    let waid = normalize_phone_digits_for_wa(&clean_phone, own_jid);
+    let waid_attr = if waid.is_empty() {
+        String::new()
+    } else {
+        format!(";waid={waid}")
+    };
+    let escaped_name = escape_vcard_value(&final_name);
+    let vcard = format!(
+        "BEGIN:VCARD\nVERSION:3.0\nN:;{escaped_name};;;\nFN:{escaped_name}\nitem1.TEL{waid_attr}:{clean_phone}\nitem1.X-ABLabel:Mobile\nEND:VCARD"
+    );
+    let wa_jid = if waid.len() >= 5 {
+        Some(format!("{waid}@s.whatsapp.net"))
+    } else {
+        None
+    };
+    let contact = SharedContact {
+        display_name: final_name,
+        phones: if clean_phone.is_empty() {
+            Vec::new()
+        } else {
+            vec![clean_phone]
+        },
+        wa_jid,
+        vcard: vcard.clone(),
+    };
+    (vcard, contact)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub id: String,
@@ -444,6 +695,8 @@ pub struct ChatMessage {
     pub forwarding_score: u32,
     #[serde(default)]
     pub poll: Option<PollData>,
+    #[serde(default)]
+    pub contacts: Vec<SharedContact>,
 }
 
 impl ChatMessage {
@@ -733,11 +986,10 @@ pub enum UiCommand {
         message_secret: Vec<u8>,
         selected_options: Vec<String>,
     },
-    SendContact {
+    SendContacts {
         chat_jid: String,
         temp_id: String,
-        display_name: String,
-        phone: String,
+        contacts: Vec<(String, String)>,
     },
     SendVoiceNote {
         chat_jid: String,
@@ -1656,5 +1908,53 @@ pub fn write_jpeg_preview_atomic(img: &image::DynamicImage, preview_path: &Path)
     let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 85);
     if rgb.write_with_encoder(encoder).is_ok() {
         let _ = atomic_write_bytes(preview_path, &buf);
+    }
+}
+
+#[cfg(test)]
+mod vcard_tests {
+    use super::*;
+
+    #[test]
+    fn vcard_parser_handles_ios_item_groups_folded_lines_and_waid() {
+        let ios_vcard = concat!(
+            "BEGIN:VCARD\r\n",
+            "VERSION:3.0\r\n",
+            "N:Santoso;Budi;;;\r\n",
+            "FN:Budi\\, Santoso\r\n",
+            "item1.TEL;type=CELL;waid=6281234567890:+62 812-3456-\r\n",
+            " 7890\r\n",
+            "item1.X-ABLabel:Mobile\r\n",
+            "END:VCARD"
+        );
+        let parsed = parse_vcard_contact(None, ios_vcard);
+        assert_eq!(parsed.display_name, "Budi, Santoso");
+        assert_eq!(parsed.phones, vec!["+62 812-3456-7890"]);
+        assert_eq!(
+            parsed.wa_jid.as_deref(),
+            Some("6281234567890@s.whatsapp.net")
+        );
+    }
+
+    #[test]
+    fn build_whatsapp_vcard_normalizes_local_prefix_and_roundtrips() {
+        assert_eq!(
+            normalize_phone_digits_for_wa("0812-3456-7890", Some("62899000111@s.whatsapp.net")),
+            "6281234567890"
+        );
+        let (vcard, built) =
+            build_whatsapp_vcard("Rina Putri", "081234567890", Some("62899000111@s.whatsapp.net"));
+        assert!(vcard.contains("item1.TEL;waid=6281234567890:081234567890"));
+        assert_eq!(
+            built.wa_jid.as_deref(),
+            Some("6281234567890@s.whatsapp.net")
+        );
+        let reparsed = parse_vcard_contact(Some(&built.display_name), &vcard);
+        assert_eq!(reparsed.display_name, "Rina Putri");
+        assert_eq!(reparsed.phones, vec!["081234567890"]);
+        assert_eq!(
+            reparsed.wa_jid.as_deref(),
+            Some("6281234567890@s.whatsapp.net")
+        );
     }
 }

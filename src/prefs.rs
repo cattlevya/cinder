@@ -41,6 +41,113 @@ pub enum ThemeStyle {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum NotificationSound {
+    #[default]
+    Circles,
+    BubblePop,
+    MusicBox,
+    KittyBell,
+    Sparkle,
+    PeachDrop,
+    TriTone,
+    Note,
+    Rebound,
+    Bamboo,
+    Chord,
+    Glass,
+    Pulse,
+    Popcorn,
+    Aurora,
+    Custom,
+    Silent,
+}
+
+impl NotificationSound {
+    pub const ALL: [Self; 17] = [
+        Self::Circles,
+        Self::BubblePop,
+        Self::MusicBox,
+        Self::KittyBell,
+        Self::Sparkle,
+        Self::PeachDrop,
+        Self::TriTone,
+        Self::Note,
+        Self::Rebound,
+        Self::Bamboo,
+        Self::Chord,
+        Self::Glass,
+        Self::Pulse,
+        Self::Popcorn,
+        Self::Aurora,
+        Self::Custom,
+        Self::Silent,
+    ];
+
+    #[cfg(test)]
+    pub const PRESETS: [Self; 15] = [
+        Self::Circles,
+        Self::BubblePop,
+        Self::MusicBox,
+        Self::KittyBell,
+        Self::Sparkle,
+        Self::PeachDrop,
+        Self::TriTone,
+        Self::Note,
+        Self::Rebound,
+        Self::Bamboo,
+        Self::Chord,
+        Self::Glass,
+        Self::Pulse,
+        Self::Popcorn,
+        Self::Aurora,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Circles => "Circles",
+            Self::BubblePop => "Bubble Pop",
+            Self::MusicBox => "Music Box",
+            Self::KittyBell => "Kitty Bell",
+            Self::Sparkle => "Sparkle",
+            Self::PeachDrop => "Peach Drop",
+            Self::TriTone => "Tri-tone",
+            Self::Note => "Note",
+            Self::Rebound => "Rebound",
+            Self::Bamboo => "Bamboo",
+            Self::Chord => "Chord",
+            Self::Glass => "Glass",
+            Self::Pulse => "Pulse",
+            Self::Popcorn => "Popcorn",
+            Self::Aurora => "Aurora",
+            Self::Custom => "Custom",
+            Self::Silent => "Silent",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Circles => "iPhone-style dreamy sparkling bell cascade (default).",
+            Self::BubblePop => "Cute bubbly double water-droplet bloop.",
+            Self::MusicBox => "Sweet tinkling celesta music-box arpeggio.",
+            Self::KittyBell => "Bright tiny double collar-bell jingle.",
+            Self::Sparkle => "Playful rising fairy glockenspiel flutter.",
+            Self::PeachDrop => "Cozy warm kalimba bounce triad.",
+            Self::TriTone => "Classic 3-note ascending chime.",
+            Self::Note => "Crisp resonant marimba tone.",
+            Self::Rebound => "Bouncy modern two-note cadence.",
+            Self::Bamboo => "Warm hollow double wood tap.",
+            Self::Chord => "Luminous electric-piano major chord.",
+            Self::Glass => "Clear crystalline bell ping.",
+            Self::Pulse => "Soft rhythmic double pulse.",
+            Self::Popcorn => "Playful three-tap staccato pop.",
+            Self::Aurora => "Gentle rising bell triad.",
+            Self::Custom => "Play your own WAV, MP3, M4A, or OGG/Opus audio file.",
+            Self::Silent => "Show visual toast alerts without audio.",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum MascotStyle {
     #[default]
     Cat,
@@ -177,6 +284,9 @@ pub struct AppPrefs {
     pub notify_when_focused: bool,
     #[serde(default)]
     pub notify_focused_v2: bool,
+    pub notif_sound: NotificationSound,
+    pub notif_custom_sound_path: Option<PathBuf>,
+    pub notif_sound_volume: f32,
     pub privacy: PrivacyConfig,
     pub wallpaper_path: Option<PathBuf>,
     pub wallpaper_fit: WallpaperFit,
@@ -203,6 +313,9 @@ impl Default for AppPrefs {
             respect_muted_chats: true,
             notify_when_focused: false,
             notify_focused_v2: true,
+            notif_sound: NotificationSound::TriTone,
+            notif_custom_sound_path: None,
+            notif_sound_volume: 0.80,
             privacy: PrivacyConfig::default(),
             wallpaper_path: None,
             wallpaper_fit: WallpaperFit::Smart,
@@ -219,6 +332,16 @@ impl AppPrefs {
             self.notify_focused_v2 = true;
         }
         self.zoom = sanitize_zoom(self.zoom);
+        self.notif_sound_volume = if self.notif_sound_volume.is_finite() {
+            self.notif_sound_volume.clamp(0.0, 1.0)
+        } else {
+            0.80
+        };
+        if let Some(ref p) = self.notif_custom_sound_path
+            && !p.is_file()
+        {
+            self.notif_custom_sound_path = None;
+        }
         self.idle_dim_secs = self.idle_dim_secs.min(3600);
         self.wallpaper_dim = if self.wallpaper_dim.is_finite() {
             self.wallpaper_dim.clamp(0.0, 0.80)

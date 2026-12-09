@@ -4786,6 +4786,7 @@ mod tests {
             starred: false,
             forwarding_score: 0,
             poll: None,
+            contacts: Vec::new(),
         }
     }
 
@@ -5413,6 +5414,7 @@ mod tests {
                     starred: false,
                     forwarding_score: 0,
                     poll: None,
+                    contacts: Vec::new(),
                 },
                 ChatMessage {
                     id: "misrouted1".to_string(),
@@ -5433,6 +5435,7 @@ mod tests {
                     starred: false,
                     forwarding_score: 0,
                     poll: None,
+                    contacts: Vec::new(),
                 },
             ]),
         );
@@ -5515,6 +5518,7 @@ mod tests {
             starred: false,
             forwarding_score: 0,
             poll: None,
+            contacts: Vec::new(),
         };
         cache.upsert_message(msg.clone(), None, false);
         assert_eq!(cache.stickers.len(), 1, "Same sha256 in hex vs base64 must dedup");
@@ -5957,6 +5961,7 @@ mod tests {
             starred: true,
             forwarding_score: 0,
             poll: None,
+            contacts: Vec::new(),
         };
         msg.text = "foto diedit".to_string();
         cache.upsert_message(msg, None, false);
@@ -6163,6 +6168,7 @@ mod tests {
                 starred: false,
                 forwarding_score: 0,
                 poll: None,
+                contacts: Vec::new(),
             }]),
         );
 
@@ -6657,6 +6663,7 @@ mod tests {
             starred: false,
             forwarding_score: 0,
             poll: None,
+            contacts: Vec::new(),
         };
         cache.upsert_message(msg, None, false);
 

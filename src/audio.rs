@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 pub const WA_SAMPLE_RATE: u32 = 16_000;
 pub const WA_FRAME_SAMPLES: usize = 960;
+pub const NOTIF_SAMPLE_RATE: u32 = 44_100;
 const MIC_QUEUE_CAP: usize = 4;
 
 fn push_latest_mic_frame(
@@ -859,11 +860,15 @@ mod winmm {
 
     impl WaveFormatEx {
         fn wa_pcm() -> Self {
+            Self::mono_pcm(WA_SAMPLE_RATE)
+        }
+
+        fn mono_pcm(sample_rate: u32) -> Self {
             Self {
                 w_format_tag: WAVE_FORMAT_PCM,
                 n_channels: 1,
-                n_samples_per_sec: WA_SAMPLE_RATE,
-                n_avg_bytes_per_sec: WA_SAMPLE_RATE * 2,
+                n_samples_per_sec: sample_rate,
+                n_avg_bytes_per_sec: sample_rate * 2,
                 n_block_align: 2,
                 w_bits_per_sample: 16,
                 cb_size: 0,
@@ -917,6 +922,12 @@ mod winmm {
         fn waveOutRestart(hwo: isize) -> u32;
         fn waveOutReset(hwo: isize) -> u32;
         fn waveOutClose(hwo: isize) -> u32;
+        fn mciSendStringW(
+            lpstr_command: *const u16,
+            lpstr_return_string: *mut u16,
+            u_return_length: u32,
+            hwnd_callback: isize,
+        ) -> u32;
     }
 
     #[link(name = "kernel32")]
@@ -1706,6 +1717,125 @@ mod winmm {
         }
         ctx.request_repaint();
     }
+
+    fn run_mci(cmd: &str) -> u32 {
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = std::ffi::OsStr::new(cmd)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe { mciSendStringW(wide.as_ptr(), null_mut(), 0, 0) }
+    }
+
+    pub fn play_pcm_one_shot(samples: &[i16], sample_rate: u32) -> bool {
+        if samples.is_empty() || unsafe { waveOutGetNumDevs() } == 0 {
+            return false;
+        }
+        let fmt = WaveFormatEx::mono_pcm(sample_rate);
+        let ev = unsafe { CreateEventW(null_mut(), 0, 0, null()) };
+        let mut hwo: isize = 0;
+        let res = unsafe {
+            waveOutOpen(
+                &mut hwo,
+                WAVE_MAPPER,
+                &fmt,
+                ev as usize,
+                0,
+                if ev != 0 { CALLBACK_EVENT } else { 0 },
+            )
+        };
+        if res != MMSYSERR_NOERROR || hwo == 0 {
+            if ev != 0 {
+                unsafe {
+                    let _ = CloseHandle(ev);
+                }
+            }
+            return false;
+        }
+        let byte_len = (samples.len() * 2) as u32;
+        let mut buf = samples.to_vec();
+        let mut hdr = Box::new(WaveHdr {
+            lp_data: buf.as_mut_ptr().cast::<u8>(),
+            dw_buffer_length: byte_len,
+            dw_bytes_recorded: 0,
+            dw_user: 0,
+            dw_flags: 0,
+            dw_loops: 0,
+            lp_next: null_mut(),
+            reserved: 0,
+        });
+        let hdr_ptr: *mut WaveHdr = &mut *hdr;
+        let hdr_size = std::mem::size_of::<WaveHdr>() as u32;
+        let mut played = false;
+        unsafe {
+            if waveOutPrepareHeader(hwo, hdr_ptr, hdr_size) == MMSYSERR_NOERROR {
+                if waveOutWrite(hwo, hdr_ptr, hdr_size) == MMSYSERR_NOERROR {
+                    played = true;
+                    let max_wait_ms = ((samples.len() as u64 * 1000) / u64::from(sample_rate)) + 500;
+                    let started = Instant::now();
+                    while (read_hdr_flags(hdr_ptr) & WHDR_DONE) == 0
+                        && started.elapsed().as_millis() < u128::from(max_wait_ms)
+                    {
+                        if ev != 0 {
+                            let _ = WaitForSingleObject(ev, 50);
+                        } else {
+                            std::thread::sleep(Duration::from_millis(25));
+                        }
+                    }
+                }
+                let _ = waveOutReset(hwo);
+                let _ = waveOutUnprepareHeader(hwo, hdr_ptr, hdr_size);
+            }
+            let _ = waveOutClose(hwo);
+            if ev != 0 {
+                let _ = CloseHandle(ev);
+            }
+        }
+        played
+    }
+
+    pub fn play_custom_file(path: &std::path::Path, volume: f32) -> bool {
+        if !path.is_file() {
+            return false;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if matches!(ext.as_str(), "ogg" | "opus") {
+            let Ok(bytes) = std::fs::read(path) else {
+                return false;
+            };
+            let never = AtomicBool::new(false);
+            let Ok((mut pcm, _)) = super::decode_ogg_opus_to_pcm16k_cancelable(&bytes, &never)
+            else {
+                return false;
+            };
+            let max_samples = WA_SAMPLE_RATE as usize * 8;
+            if pcm.len() > max_samples {
+                pcm.truncate(max_samples);
+            }
+            let gain = volume.clamp(0.0, 1.0);
+            for s in &mut pcm {
+                *s = ((f32::from(*s) * gain).round()).clamp(-32767.0, 32767.0) as i16;
+            }
+            return play_pcm_one_shot(&pcm, WA_SAMPLE_RATE);
+        }
+
+        let safe_path = path.to_string_lossy().replace('"', "");
+        let _ = run_mci("close cinder_notif");
+        if run_mci(&format!("open \"{safe_path}\" alias cinder_notif")) != 0 {
+            return false;
+        }
+        let vol_1000 = (volume.clamp(0.0, 1.0) * 1000.0).round() as u32;
+        let _ = run_mci(&format!("setaudio cinder_notif volume to {vol_1000}"));
+        if run_mci("play cinder_notif") != 0 {
+            let _ = run_mci("close cinder_notif");
+            return false;
+        }
+        true
+    }
 }
 
 #[cfg(windows)]
@@ -1750,6 +1880,391 @@ fn spawn_playout_worker(
     stop: Arc<AtomicBool>,
 ) -> (bool, JoinHandle<()>) {
     winmm::spawn_playout_worker(speaker_rx, remote_level, stop)
+}
+
+#[derive(Clone, Copy)]
+struct ChimeNote {
+    start_s: f32,
+    freq_hz: f32,
+    decay_s: f32,
+    gain: f32,
+    harm_2: f32,
+    harm_3: f32,
+    wood_ratio: f32,
+}
+
+fn mix_chime_notes(total_secs: f32, notes: &[ChimeNote], volume: f32) -> Vec<i16> {
+    let gain = volume.clamp(0.0, 1.0);
+    if gain <= 0.001 || notes.is_empty() {
+        return Vec::new();
+    }
+    let sr = NOTIF_SAMPLE_RATE as f32;
+    let total_samples = ((total_secs * sr).round() as usize).max(1);
+    let mut acc = vec![0.0_f32; total_samples];
+    let attack_s = 0.0045_f32;
+    let two_pi = 2.0 * std::f32::consts::PI;
+
+    for note in notes {
+        let start_idx = ((note.start_s * sr).round() as usize).min(total_samples);
+        let tail_end = (((note.start_s + note.decay_s * 3.8) * sr).ceil() as usize)
+            .min(total_samples);
+        for (i, slot) in acc.iter_mut().enumerate().take(tail_end).skip(start_idx) {
+            let t = (i - start_idx) as f32 / sr;
+            let atk = if t < attack_s {
+                let u = t / attack_s;
+                0.5 - 0.5 * (u * std::f32::consts::PI).cos()
+            } else {
+                1.0
+            };
+            let env = (-t / note.decay_s.max(0.02)).exp() * atk;
+            let h2_env = (-t / (note.decay_s * 0.55).max(0.015)).exp() * atk;
+            let h3_env = (-t / (note.decay_s * 0.30).max(0.010)).exp() * atk;
+            let w_env = (-t / 0.038).exp() * atk;
+            let p1 = two_pi * note.freq_hz * t;
+            let sample = (p1.sin() * env)
+                + note.harm_2 * ((p1 * 2.0).sin() * h2_env)
+                + note.harm_3 * ((p1 * 3.0).sin() * h3_env)
+                + note.wood_ratio * ((p1 * 2.76).sin() * w_env);
+            *slot += sample * note.gain;
+        }
+    }
+
+    let fade_len = ((0.020 * sr) as usize).min(total_samples / 4).max(1);
+    for k in 0..fade_len {
+        let idx = total_samples - 1 - k;
+        acc[idx] *= k as f32 / fade_len as f32;
+    }
+
+    let peak = acc.iter().fold(0.0_f32, |m, &x| m.max(x.abs()));
+    let norm = if peak > 0.85 { 0.85 / peak } else { 1.0 };
+    acc.into_iter()
+        .map(|s| {
+            let shaped = (s * norm * 1.15).tanh() * gain;
+            (shaped * 27_000.0).clamp(-32_767.0, 32_767.0) as i16
+        })
+        .collect()
+}
+
+fn mix_pitch_droplets(total_secs: f32, droplets: &[(f32, f32, f32, f32, f32)], volume: f32) -> Vec<i16> {
+    let gain = volume.clamp(0.0, 1.0);
+    if gain <= 0.001 || total_secs <= 0.02 {
+        return Vec::new();
+    }
+    let sr = NOTIF_SAMPLE_RATE as f32;
+    let total_samples = ((total_secs * sr).round() as usize).max(1);
+    let mut acc = vec![0.0_f32; total_samples];
+    let two_pi = std::f32::consts::TAU;
+
+    for &(start_s, dur_s, f_start, f_end, note_gain) in droplets {
+        let start_idx = ((start_s * sr).round() as usize).min(total_samples);
+        let len = ((dur_s * sr).round() as usize).min(total_samples - start_idx);
+        let atk_samples = (0.003 * sr).max(1.0);
+        let mut phase = 0.0_f32;
+        for (i, slot) in acc[start_idx..(start_idx + len)].iter_mut().enumerate() {
+            let frac = (i as f32 / (len.max(1) as f32)).clamp(0.0, 1.0);
+            let freq = f_start + (f_end - f_start) * frac.powf(0.75);
+            phase += two_pi * freq / sr;
+            let atk = if (i as f32) < atk_samples {
+                let u = i as f32 / atk_samples;
+                0.5 - 0.5 * (u * std::f32::consts::PI).cos()
+            } else {
+                1.0
+            };
+            let env = (1.0 - frac).powf(1.6) * atk;
+            let s = phase.sin() + 0.20 * (phase * 2.0).sin() * (1.0 - frac);
+            *slot += s * env * note_gain;
+        }
+    }
+
+    let peak = acc.iter().fold(0.0_f32, |m, &x| m.max(x.abs()));
+    let norm = if peak > 0.85 { 0.85 / peak } else { 1.0 };
+    acc.into_iter()
+        .map(|s| {
+            let shaped = (s * norm * 1.15).tanh() * gain;
+            (shaped * 27_000.0).clamp(-32_767.0, 32_767.0) as i16
+        })
+        .collect()
+}
+
+fn mix_circles_chime(volume: f32) -> Vec<i16> {
+    let gain = volume.clamp(0.0, 1.0);
+    if gain <= 0.001 {
+        return Vec::new();
+    }
+    let sr = NOTIF_SAMPLE_RATE as f32;
+    let total_secs = 1.32_f32;
+    let total_samples = ((total_secs * sr).round() as usize).max(1);
+    let mut dry = vec![0.0_f32; total_samples];
+    let two_pi = std::f32::consts::TAU;
+
+    // Bouncy E-major glass-marimba arpeggio motif inspired by Apple's iOS Circles tone
+    let notes = [
+        (0.000_f32, 659.25_f32, 0.16_f32, 0.78_f32), // E5
+        (0.112, 830.61, 0.16, 0.84),                  // G#5
+        (0.224, 987.77, 0.17, 0.90),                  // B5
+        (0.336, 1318.51, 0.22, 1.00),                 // E6
+        (0.448, 987.77, 0.17, 0.82),                  // B5
+        (0.560, 830.61, 0.18, 0.76),                  // G#5
+        (0.672, 1318.51, 0.30, 0.96),                 // E6 resolving chime
+    ];
+    for (start_s, freq_hz, decay_s, note_gain) in notes {
+        let start_idx = ((start_s * sr).round() as usize).min(total_samples);
+        let max_len = ((decay_s * 5.0 * sr).round() as usize).min(total_samples - start_idx);
+        let atk_samples = 0.0035 * sr;
+        for (i, slot) in dry[start_idx..(start_idx + max_len)].iter_mut().enumerate() {
+            let t = i as f32 / sr;
+            let atk = if (i as f32) < atk_samples {
+                let u = i as f32 / atk_samples;
+                0.5 - 0.5 * (u * std::f32::consts::PI).cos()
+            } else {
+                1.0
+            };
+            let env = (-t / decay_s).exp() * atk;
+            let h2_env = (-t / (decay_s * 0.55)).exp() * atk;
+            let h4_env = (-t / 0.045).exp() * atk;
+            let p1 = two_pi * freq_hz * t;
+            let s = p1.sin() * env
+                + 0.24 * (p1 * 2.0).sin() * h2_env
+                + 0.10 * (p1 * 4.0).sin() * h4_env;
+            *slot += s * note_gain;
+        }
+    }
+
+    // Apply circular ping-pong-inspired smoothed delay taps (+224ms and +448ms)
+    let mut wet = dry.clone();
+    let tap1 = (0.224 * sr).round() as usize;
+    let tap2 = (0.448 * sr).round() as usize;
+    let mut lp1 = 0.0_f32;
+    let mut lp2 = 0.0_f32;
+    for i in 0..total_samples {
+        if i >= tap1 {
+            lp1 = lp1 * 0.45 + dry[i - tap1] * 0.55;
+            wet[i] += lp1 * 0.36;
+        }
+        if i >= tap2 {
+            lp2 = lp2 * 0.60 + dry[i - tap2] * 0.40;
+            wet[i] += lp2 * 0.16;
+        }
+    }
+
+    let fade_len = ((0.030 * sr) as usize).min(total_samples / 4).max(1);
+    for k in 0..fade_len {
+        let idx = total_samples - 1 - k;
+        wet[idx] *= k as f32 / fade_len as f32;
+    }
+
+    let peak = wet.iter().fold(0.0_f32, |m, &x| m.max(x.abs()));
+    let norm = if peak > 0.85 { 0.85 / peak } else { 1.0 };
+    wet.into_iter()
+        .map(|s| {
+            let shaped = (s * norm * 1.15).tanh() * gain;
+            (shaped * 27_000.0).clamp(-32_767.0, 32_767.0) as i16
+        })
+        .collect()
+}
+
+/// Synthesizes warm 44.1 kHz mono PCM for Cinder's built-in iPhone-inspired alert tones.
+pub fn synthesize_notification_chime_pcm(
+    sound: crate::prefs::NotificationSound,
+    volume: f32,
+) -> Vec<i16> {
+    use crate::prefs::NotificationSound;
+    match sound {
+        NotificationSound::Circles => mix_circles_chime(volume),
+        NotificationSound::BubblePop => mix_pitch_droplets(
+            0.36,
+            &[
+                (0.000, 0.115, 520.0, 1080.0, 0.92),
+                (0.110, 0.145, 760.0, 1520.0, 1.00),
+            ],
+            volume,
+        ),
+        NotificationSound::MusicBox => mix_chime_notes(
+            0.72,
+            &[
+                ChimeNote { start_s: 0.000, freq_hz: 1046.50, decay_s: 0.18, gain: 0.86, harm_2: 0.26, harm_3: 0.10, wood_ratio: 0.04 },
+                ChimeNote { start_s: 0.095, freq_hz: 1318.51, decay_s: 0.18, gain: 0.90, harm_2: 0.26, harm_3: 0.10, wood_ratio: 0.04 },
+                ChimeNote { start_s: 0.190, freq_hz: 1567.98, decay_s: 0.19, gain: 0.94, harm_2: 0.24, harm_3: 0.08, wood_ratio: 0.04 },
+                ChimeNote { start_s: 0.285, freq_hz: 2093.00, decay_s: 0.26, gain: 1.00, harm_2: 0.20, harm_3: 0.06, wood_ratio: 0.02 },
+            ],
+            volume,
+        ),
+        NotificationSound::KittyBell => mix_chime_notes(
+            0.52,
+            &[
+                ChimeNote { start_s: 0.000, freq_hz: 2093.00, decay_s: 0.11, gain: 0.88, harm_2: 0.35, harm_3: 0.18, wood_ratio: 0.00 },
+                ChimeNote { start_s: 0.000, freq_hz: 3135.96, decay_s: 0.09, gain: 0.45, harm_2: 0.22, harm_3: 0.08, wood_ratio: 0.00 },
+                ChimeNote { start_s: 0.110, freq_hz: 2349.32, decay_s: 0.15, gain: 0.96, harm_2: 0.34, harm_3: 0.16, wood_ratio: 0.00 },
+                ChimeNote { start_s: 0.110, freq_hz: 3520.00, decay_s: 0.12, gain: 0.46, harm_2: 0.20, harm_3: 0.06, wood_ratio: 0.00 },
+            ],
+            volume,
+        ),
+        NotificationSound::Sparkle => mix_chime_notes(
+            0.74,
+            &[
+                ChimeNote { start_s: 0.000, freq_hz: 880.00, decay_s: 0.14, gain: 0.78, harm_2: 0.24, harm_3: 0.08, wood_ratio: 0.00 },
+                ChimeNote { start_s: 0.055, freq_hz: 1108.73, decay_s: 0.14, gain: 0.82, harm_2: 0.24, harm_3: 0.08, wood_ratio: 0.00 },
+                ChimeNote { start_s: 0.110, freq_hz: 1318.51, decay_s: 0.15, gain: 0.86, harm_2: 0.24, harm_3: 0.08, wood_ratio: 0.00 },
+                ChimeNote { start_s: 0.165, freq_hz: 1760.00, decay_s: 0.18, gain: 0.92, harm_2: 0.22, harm_3: 0.06, wood_ratio: 0.00 },
+                ChimeNote { start_s: 0.220, freq_hz: 2217.46, decay_s: 0.26, gain: 0.98, harm_2: 0.18, harm_3: 0.05, wood_ratio: 0.00 },
+            ],
+            volume,
+        ),
+        NotificationSound::PeachDrop => mix_chime_notes(
+            0.50,
+            &[
+                ChimeNote { start_s: 0.000, freq_hz: 783.99, decay_s: 0.09, gain: 0.86, harm_2: 0.18, harm_3: 0.04, wood_ratio: 0.24 },
+                ChimeNote { start_s: 0.085, freq_hz: 987.77, decay_s: 0.09, gain: 0.92, harm_2: 0.18, harm_3: 0.04, wood_ratio: 0.22 },
+                ChimeNote { start_s: 0.170, freq_hz: 1174.66, decay_s: 0.14, gain: 0.98, harm_2: 0.16, harm_3: 0.04, wood_ratio: 0.18 },
+            ],
+            volume,
+        ),
+        NotificationSound::TriTone => mix_chime_notes(
+            0.66,
+            &[
+                ChimeNote { start_s: 0.00, freq_hz: 783.99, decay_s: 0.13, gain: 0.88, harm_2: 0.28, harm_3: 0.08, wood_ratio: 0.08 },
+                ChimeNote { start_s: 0.11, freq_hz: 987.77, decay_s: 0.14, gain: 0.94, harm_2: 0.28, harm_3: 0.08, wood_ratio: 0.08 },
+                ChimeNote { start_s: 0.22, freq_hz: 1174.66, decay_s: 0.21, gain: 1.00, harm_2: 0.26, harm_3: 0.08, wood_ratio: 0.06 },
+            ],
+            volume,
+        ),
+        NotificationSound::Note => mix_chime_notes(
+            0.54,
+            &[
+                ChimeNote { start_s: 0.00, freq_hz: 587.33, decay_s: 0.18, gain: 1.00, harm_2: 0.34, harm_3: 0.14, wood_ratio: 0.10 },
+                ChimeNote { start_s: 0.00, freq_hz: 1174.66, decay_s: 0.11, gain: 0.24, harm_2: 0.10, harm_3: 0.00, wood_ratio: 0.00 },
+            ],
+            volume,
+        ),
+        NotificationSound::Rebound => mix_chime_notes(
+            0.58,
+            &[
+                ChimeNote { start_s: 0.00, freq_hz: 698.46, decay_s: 0.09, gain: 0.86, harm_2: 0.22, harm_3: 0.06, wood_ratio: 0.18 },
+                ChimeNote { start_s: 0.125, freq_hz: 932.33, decay_s: 0.19, gain: 1.00, harm_2: 0.30, harm_3: 0.10, wood_ratio: 0.12 },
+            ],
+            volume,
+        ),
+        NotificationSound::Bamboo => mix_chime_notes(
+            0.40,
+            &[
+                ChimeNote { start_s: 0.00, freq_hz: 880.00, decay_s: 0.07, gain: 0.92, harm_2: 0.14, harm_3: 0.04, wood_ratio: 0.32 },
+                ChimeNote { start_s: 0.105, freq_hz: 1318.51, decay_s: 0.10, gain: 0.98, harm_2: 0.14, harm_3: 0.04, wood_ratio: 0.28 },
+            ],
+            volume,
+        ),
+        NotificationSound::Chord => mix_chime_notes(
+            0.70,
+            &[
+                ChimeNote { start_s: 0.000, freq_hz: 523.25, decay_s: 0.24, gain: 0.72, harm_2: 0.20, harm_3: 0.05, wood_ratio: 0.02 },
+                ChimeNote { start_s: 0.018, freq_hz: 659.25, decay_s: 0.24, gain: 0.72, harm_2: 0.20, harm_3: 0.05, wood_ratio: 0.02 },
+                ChimeNote { start_s: 0.036, freq_hz: 783.99, decay_s: 0.24, gain: 0.72, harm_2: 0.20, harm_3: 0.05, wood_ratio: 0.02 },
+                ChimeNote { start_s: 0.054, freq_hz: 987.77, decay_s: 0.26, gain: 0.76, harm_2: 0.18, harm_3: 0.04, wood_ratio: 0.02 },
+            ],
+            volume,
+        ),
+        NotificationSound::Glass => mix_chime_notes(
+            0.60,
+            &[
+                ChimeNote { start_s: 0.00, freq_hz: 1318.51, decay_s: 0.20, gain: 0.90, harm_2: 0.32, harm_3: 0.16, wood_ratio: 0.00 },
+                ChimeNote { start_s: 0.012, freq_hz: 1975.53, decay_s: 0.15, gain: 0.52, harm_2: 0.18, harm_3: 0.06, wood_ratio: 0.00 },
+            ],
+            volume,
+        ),
+        NotificationSound::Pulse => mix_chime_notes(
+            0.52,
+            &[
+                ChimeNote { start_s: 0.00, freq_hz: 783.99, decay_s: 0.12, gain: 0.86, harm_2: 0.18, harm_3: 0.04, wood_ratio: 0.04 },
+                ChimeNote { start_s: 0.18, freq_hz: 783.99, decay_s: 0.16, gain: 0.96, harm_2: 0.20, harm_3: 0.05, wood_ratio: 0.04 },
+            ],
+            volume,
+        ),
+        NotificationSound::Popcorn => mix_chime_notes(
+            0.46,
+            &[
+                ChimeNote { start_s: 0.000, freq_hz: 659.25, decay_s: 0.065, gain: 0.88, harm_2: 0.16, harm_3: 0.04, wood_ratio: 0.22 },
+                ChimeNote { start_s: 0.095, freq_hz: 880.00, decay_s: 0.065, gain: 0.92, harm_2: 0.16, harm_3: 0.04, wood_ratio: 0.22 },
+                ChimeNote { start_s: 0.190, freq_hz: 1174.66, decay_s: 0.110, gain: 1.00, harm_2: 0.16, harm_3: 0.04, wood_ratio: 0.18 },
+            ],
+            volume,
+        ),
+        NotificationSound::Aurora => mix_chime_notes(
+            0.78,
+            &[
+                ChimeNote { start_s: 0.00, freq_hz: 523.25, decay_s: 0.18, gain: 0.82, harm_2: 0.26, harm_3: 0.10, wood_ratio: 0.00 },
+                ChimeNote { start_s: 0.12, freq_hz: 783.99, decay_s: 0.20, gain: 0.88, harm_2: 0.26, harm_3: 0.10, wood_ratio: 0.00 },
+                ChimeNote { start_s: 0.24, freq_hz: 1174.66, decay_s: 0.26, gain: 0.96, harm_2: 0.24, harm_3: 0.08, wood_ratio: 0.00 },
+            ],
+            volume,
+        ),
+        NotificationSound::Custom | NotificationSound::Silent => Vec::new(),
+    }
+}
+
+fn notif_sound_tx() -> &'static std::sync::mpsc::SyncSender<(crate::model::NotifySoundConfig, bool)> {
+    static TX: std::sync::OnceLock<std::sync::mpsc::SyncSender<(crate::model::NotifySoundConfig, bool)>> =
+        std::sync::OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(crate::model::NotifySoundConfig, bool)>(6);
+        let _ = std::thread::Builder::new()
+            .name("wa-notif-sound".into())
+            .spawn(move || {
+                let mut last_alert_at: Option<Instant> = None;
+                while let Ok((cfg, is_preview)) = rx.recv() {
+                    if !is_preview
+                        && last_alert_at.is_some_and(|t| t.elapsed() < Duration::from_millis(350))
+                    {
+                        continue;
+                    }
+                    if !is_preview {
+                        last_alert_at = Some(Instant::now());
+                    }
+                    #[cfg(windows)]
+                    {
+                        let played_custom = cfg.sound == crate::prefs::NotificationSound::Custom
+                            && cfg
+                                .custom_path
+                                .as_deref()
+                                .is_some_and(|p| winmm::play_custom_file(p, cfg.volume));
+                        if !played_custom {
+                            let target_sound = if cfg.sound == crate::prefs::NotificationSound::Custom {
+                                crate::prefs::NotificationSound::Circles
+                            } else {
+                                cfg.sound
+                            };
+                            let pcm = synthesize_notification_chime_pcm(target_sound, cfg.volume);
+                            let _ = winmm::play_pcm_one_shot(&pcm, NOTIF_SAMPLE_RATE);
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let _ = cfg;
+                    }
+                }
+            });
+        tx
+    })
+}
+
+/// Plays a notification alert chime non-blockingly for an incoming message or call.
+pub fn play_notification_sound(cfg: crate::model::NotifySoundConfig) {
+    if std::env::var_os("CINDER_SCREENSHOT").is_some()
+        || cfg.sound == crate::prefs::NotificationSound::Silent
+        || cfg.volume <= 0.005
+    {
+        return;
+    }
+    let _ = notif_sound_tx().try_send((cfg, false));
+}
+
+/// Plays an immediate notification sound preview from Settings without alert coalescing.
+pub fn play_notification_sound_preview(cfg: crate::model::NotifySoundConfig) {
+    if std::env::var_os("CINDER_SCREENSHOT").is_some()
+        || cfg.sound == crate::prefs::NotificationSound::Silent
+        || cfg.volume <= 0.005
+    {
+        return;
+    }
+    let _ = notif_sound_tx().try_send((cfg, true));
 }
 
 #[cfg(test)]
@@ -1882,5 +2397,29 @@ mod tests {
         assert_eq!(res.len(), 16);
         assert!(res.iter().all(|&v| (0.15..=1.0).contains(&v)));
         assert!((res[8] - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn notification_sound_presets_synthesize_valid_chimes_and_scale_with_volume() {
+        assert_eq!(
+            crate::prefs::NotificationSound::default(),
+            crate::prefs::NotificationSound::Circles
+        );
+        for preset in crate::prefs::NotificationSound::PRESETS {
+            let pcm = synthesize_notification_chime_pcm(preset, 0.85);
+            assert!(
+                pcm.len() >= NOTIF_SAMPLE_RATE as usize / 4,
+                "Preset {preset:?} should synthesize audible chime buffer"
+            );
+            assert!(
+                compute_pcm_rms(&pcm) > 0.02,
+                "Preset {preset:?} RMS too quiet"
+            );
+        }
+        assert!(synthesize_notification_chime_pcm(crate::prefs::NotificationSound::Silent, 1.0).is_empty());
+        assert!(synthesize_notification_chime_pcm(crate::prefs::NotificationSound::Custom, 1.0).is_empty());
+        let soft = synthesize_notification_chime_pcm(crate::prefs::NotificationSound::Circles, 0.2);
+        let loud = synthesize_notification_chime_pcm(crate::prefs::NotificationSound::Circles, 0.9);
+        assert!(compute_pcm_rms(&loud) > compute_pcm_rms(&soft));
     }
 }

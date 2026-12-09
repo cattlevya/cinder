@@ -2193,7 +2193,10 @@ pub fn render_sidebar(
     action
 }
 
-fn collect_new_chat_contacts(cache: &UiCache, query: &str) -> Vec<(String, String, String)> {
+pub(crate) fn collect_new_chat_contacts(
+    cache: &UiCache,
+    query: &str,
+) -> Vec<(String, String, String)> {
     let q_trimmed = query.trim();
     let q_low = q_trimmed.to_lowercase();
     let q_digits: String = q_trimmed.chars().filter(|c| c.is_ascii_digit()).collect();
@@ -3201,6 +3204,7 @@ mod tests {
                 starred: false,
                 forwarding_score: 0,
                 poll: None,
+                contacts: Vec::new(),
             },
             None,
             false,
@@ -3231,6 +3235,7 @@ mod tests {
                 starred: false,
                 forwarding_score: 0,
                 poll: None,
+                contacts: Vec::new(),
             },
             None,
             false,
@@ -3261,6 +3266,7 @@ mod tests {
                 starred: false,
                 forwarding_score: 0,
                 poll: None,
+                contacts: Vec::new(),
             },
             None,
             false,
@@ -3291,6 +3297,7 @@ mod tests {
                 starred: false,
                 forwarding_score: 0,
                 poll: None,
+                contacts: Vec::new(),
             },
             None,
             false,
@@ -3321,6 +3328,7 @@ mod tests {
                 starred: false,
                 forwarding_score: 0,
                 poll: None,
+                contacts: Vec::new(),
             },
             None,
             false,
@@ -3465,6 +3473,7 @@ mod tests {
                 starred: false,
                 forwarding_score: 0,
                 poll: None,
+                contacts: Vec::new(),
             },
             None,
             false,
@@ -3501,6 +3510,7 @@ mod tests {
                 starred: false,
                 forwarding_score: 0,
                 poll: None,
+                contacts: Vec::new(),
             },
             None,
             false,
@@ -3734,6 +3744,7 @@ mod tests {
             starred: false,
             forwarding_score: 0,
             poll: None,
+            contacts: Vec::new(),
         };
         cache.upsert_message(msg1.clone(), None, false);
         msg1.id = "m2".to_string();
@@ -3850,6 +3861,7 @@ mod tests {
             starred: false,
             forwarding_score: 0,
             poll: None,
+            contacts: Vec::new(),
         };
         cache.upsert_message(msg1.clone(), None, false);
         msg1.id = "m2".to_string();
@@ -3962,6 +3974,7 @@ mod tests {
                 starred: false,
                 forwarding_score: 0,
                 poll: None,
+                contacts: Vec::new(),
             },
             None,
             false,
@@ -4460,6 +4473,7 @@ mod tests {
                     starred: false,
                     forwarding_score: 0,
                     poll: None,
+                    contacts: Vec::new(),
                 },
                 None,
                 false,
@@ -5031,6 +5045,7 @@ mod tests {
                 starred: false,
                 forwarding_score: 0,
                 poll: None,
+                contacts: Vec::new(),
             },
             None,
             false,
@@ -5160,6 +5175,7 @@ mod tests {
                 starred: false,
                 forwarding_score: 0,
                 poll: None,
+                contacts: Vec::new(),
             },
             None,
             false,
@@ -5378,6 +5394,7 @@ mod tests {
                 starred: false,
                 forwarding_score: 0,
                 poll: None,
+                contacts: Vec::new(),
             },
             None,
             false,
@@ -5451,6 +5468,7 @@ mod tests {
                 starred: false,
                 forwarding_score: 0,
                 poll: None,
+                contacts: Vec::new(),
             },
             None,
             true,
@@ -5498,6 +5516,7 @@ mod tests {
                 starred: false,
                 forwarding_score: 0,
                 poll: None,
+                contacts: Vec::new(),
             },
             None,
             false,
@@ -6062,6 +6081,7 @@ mod tests {
                 starred: false,
                 forwarding_score: 0,
                 poll: None,
+                contacts: Vec::new(),
             },
             None,
             false,
@@ -6097,6 +6117,7 @@ mod tests {
                 starred: false,
                 forwarding_score: 0,
                 poll: None,
+                contacts: Vec::new(),
             },
             None,
             false,

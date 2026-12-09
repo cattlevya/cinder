@@ -414,6 +414,9 @@ impl CinderApp {
                 theme_style: self.cache.prefs.theme_style,
                 bubble_style: self.cache.prefs.bubble_style,
             };
+            guard.sound = self.cache.prefs.notif_sound;
+            guard.custom_sound_path = self.cache.prefs.notif_custom_sound_path.clone();
+            guard.sound_volume = self.cache.prefs.notif_sound_volume;
         }
     }
 
@@ -1897,80 +1900,14 @@ impl CinderApp {
                 reply_to,
                 view_once,
             } => {
-                self.chat_state.unread_divider = None;
-                self.dispatch_mark_chat_read(&chat_jid, false);
-                let was_archived = self
-                    .cache
-                    .chats
-                    .get(&chat_jid)
-                    .is_some_and(|c| c.archived);
-                let is_pinned = self.cache.chats.get(&chat_jid).is_some_and(|c| c.pinned);
-                let temp_id = format!("tmp_{}", chrono::Utc::now().timestamp_micros());
-                let local_ptt_opt = if view_once {
-                    None
-                } else {
-                    let local_ptt = self.media_dir.join(format!("ptt_{temp_id}.ogg"));
-                    let _ = std::fs::create_dir_all(&self.media_dir);
-                    std::fs::write(&local_ptt, &ogg_bytes)
-                        .is_ok()
-                        .then_some(local_ptt)
-                };
-                let quoted_preview = reply_to.as_ref().map(|r| r.text.clone());
-                let quoted_msg_id = reply_to.as_ref().map(|r| r.msg_id.clone());
-                let msg = ChatMessage {
-                    id: temp_id.clone(),
-                    chat_jid: chat_jid.clone(),
-                    sender_jid: String::new(),
-                    sender_name: "You".to_string(),
-                    text: String::new(),
-                    timestamp: self.cache.next_outgoing_timestamp(),
-                    from_me: true,
-                    media: Some(MediaAttachment {
-                        kind: MediaKind::Audio,
-                        filename: "voice_note.ogg".to_string(),
-                        mime_type: "audio/ogg; codecs=opus".to_string(),
-                        caption: None,
-                        local_path: local_ptt_opt,
-                        thumbnail_path: None,
-                        width: None,
-                        height: None,
-                        direct_path: None,
-                        media_key: None,
-                        file_sha256: None,
-                        file_enc_sha256: None,
-                        file_length: ogg_bytes.len() as u64,
-                        view_once,
-                        view_once_opened: false,
-                        view_once_phone_only: false,
-                        duration_secs: Some(duration_secs),
-                        video_note: false,
-                        gif_playback: false,
-                        downloading: false,
-                    }),
-                    status: MessageStatus::Sending,
-                    quoted_preview,
-                    quoted_msg_id,
-                    reactions: Vec::new(),
-                    receipts: Vec::new(),
-                    edited: false,
-                    deleted: false,
-                    starred: false,
-                    forwarding_score: 0,
-                    poll: None,
-                };
-                self.cache
-                    .upsert_message(msg, self.active_chat.as_deref(), false);
-                self.after_local_send(&chat_jid, was_archived, is_pinned);
-                self.cache_dirty = true;
-                let _ = self.cmd_tx.send(UiCommand::SendVoiceNote {
+                self.send_voice_note_message(
                     chat_jid,
-                    temp_id,
                     ogg_bytes,
                     duration_secs,
                     waveform,
                     reply_to,
                     view_once,
-                });
+                );
             }
             ChatAction::VoiceRecordError(text) => {
                 self.toast_banner = Some((text, true, Instant::now()));
@@ -2163,6 +2100,7 @@ impl CinderApp {
                         creator_jid: self.cache.own_jid.clone(),
                         votes: std::collections::HashMap::new(),
                     }),
+                    contacts: Vec::new(),
                 };
                 self.cache
                     .upsert_message(msg, self.active_chat.as_deref(), false);
@@ -2205,55 +2143,46 @@ impl CinderApp {
                     selected_options,
                 });
             }
-            ChatAction::SendContact {
-                chat_jid,
-                display_name,
-                phone,
-            } => {
-                let preview = format!("[Contact] {display_name} ({phone})");
-                self.chat_state.unread_divider = None;
-                self.dispatch_mark_chat_read(&chat_jid, false);
-                let was_archived = self
-                    .cache
-                    .chats
-                    .get(&chat_jid)
-                    .is_some_and(|c| c.archived);
-                let is_pinned = self.cache.chats.get(&chat_jid).is_some_and(|c| c.pinned);
-                let temp_id = format!("tmp_{}", chrono::Utc::now().timestamp_micros());
-                let msg = ChatMessage {
-                    id: temp_id.clone(),
-                    chat_jid: chat_jid.clone(),
-                    sender_jid: String::new(),
-                    sender_name: "You".to_string(),
-                    text: preview,
-                    timestamp: self.cache.next_outgoing_timestamp(),
-                    from_me: true,
-                    media: None,
-                    status: MessageStatus::Sending,
-                    quoted_preview: None,
-                    quoted_msg_id: None,
-                    reactions: Vec::new(),
-                    receipts: Vec::new(),
-                    edited: false,
-                    deleted: false,
-                    starred: false,
-                    forwarding_score: 0,
-                    poll: None,
-                };
-                self.cache
-                    .upsert_message(msg, self.active_chat.as_deref(), false);
-                self.after_local_send(&chat_jid, was_archived, is_pinned);
-                self.cache_dirty = true;
-                let _ = self.cmd_tx.send(UiCommand::SendContact {
-                    chat_jid,
-                    temp_id,
-                    display_name,
-                    phone,
-                });
+            ChatAction::SendContacts { chat_jid, contacts } => {
+                self.send_contacts_message(chat_jid, contacts);
+            }
+            ChatAction::OpenContactChat { jid, display_name } => {
+                let target = self.cache.canonical_chat_jid(&jid);
+                if !display_name.trim().is_empty() {
+                    self.cache.upsert_push_name(&target, &display_name);
+                }
+                if !self.cache.chats.contains_key(&target) {
+                    self.cache.upsert_chat(ChatSummary {
+                        jid: target.clone(),
+                        name: display_name,
+                        is_group: false,
+                        last_timestamp: chrono::Utc::now().timestamp(),
+                        ..Default::default()
+                    });
+                }
+                self.select_chat_and_sync(target);
+                self.chat_state.show_contact_info = false;
+                self.chat_state.inspected_contact_jid = None;
+                self.chat_state.composer_focus_requested = true;
+            }
+            ChatAction::CopyText { text, toast } => {
+                if let Some(ctx) = self.egui_ctx_slot.lock().ok().and_then(|g| g.clone()) {
+                    ctx.copy_text(text);
+                }
+                self.toast_banner = Some((toast, false, Instant::now()));
             }
             ChatAction::CopyPhoto { chat_jid, msg_id } => {
                 if let Some(ctx) = self.egui_ctx_slot.lock().ok().and_then(|g| g.clone()) {
                     self.copy_photo_for_message(&ctx, &chat_jid, &msg_id);
+                }
+            }
+            ChatAction::PasteClipboard => {
+                let pasted = crate::clipboard::read_clipboard_images_or_files(&self.media_dir);
+                if !pasted.is_empty() {
+                    for p in pasted {
+                        self.chat_state.pending_attachments.push((p, false));
+                    }
+                    self.chat_state.composer_focus_requested = true;
                 }
             }
             ChatAction::SaveMedia {
@@ -2528,7 +2457,260 @@ impl CinderApp {
                 self.toast_banner =
                     Some(("Removed saved sticker".to_string(), false, Instant::now()));
             }
+            ChatAction::ResendMessage { chat_jid, msg_id } => {
+                self.resend_failed_message(chat_jid, msg_id);
+            }
         }
+    }
+
+    fn resend_failed_message(&mut self, chat_jid: String, msg_id: String) {
+        let Some(failed) = self
+            .cache
+            .messages
+            .get(&chat_jid)
+            .and_then(|list| {
+                list.iter()
+                    .find(|m| m.id == msg_id && m.from_me && matches!(m.status, MessageStatus::Failed(_)))
+                    .cloned()
+            })
+        else {
+            return;
+        };
+
+        let reply_to = failed.quoted_msg_id.as_ref().map(|qid| {
+            let quoted = self
+                .cache
+                .messages
+                .get(&chat_jid)
+                .and_then(|list| list.iter().find(|m| m.id == *qid));
+            ReplyContext {
+                msg_id: qid.clone(),
+                sender_jid: quoted.map(|q| q.sender_jid.clone()).unwrap_or_default(),
+                text: failed.quoted_preview.clone().unwrap_or_default(),
+                from_me: quoted.is_some_and(|q| q.from_me),
+                remote_chat_jid: None,
+                remote_chat_name: None,
+            }
+        });
+
+        if !failed.contacts.is_empty() {
+            let pairs: Vec<(String, String)> = failed
+                .contacts
+                .iter()
+                .filter_map(|c| {
+                    let phone = c.phones.first().cloned().or_else(|| {
+                        c.wa_jid
+                            .as_deref()
+                            .and_then(|j| j.split('@').next())
+                            .map(|d| format!("+{d}"))
+                    })?;
+                    Some((c.display_name.clone(), phone))
+                })
+                .collect();
+            if pairs.is_empty() {
+                self.toast_banner =
+                    Some(("Cannot resend contact without a phone number.".to_string(), true, Instant::now()));
+                return;
+            }
+            self.cache.delete_message_locally(&chat_jid, &msg_id);
+            self.send_contacts_message(chat_jid, pairs);
+            return;
+        }
+
+        if let Some(media) = failed.media {
+            let Some(path) = media.local_path.filter(|p| p.exists()) else {
+                self.toast_banner =
+                    Some(("Cannot resend: local file is missing.".to_string(), true, Instant::now()));
+                return;
+            };
+            if media.kind == MediaKind::Sticker {
+                self.cache.delete_message_locally(&chat_jid, &msg_id);
+                self.send_sticker_message(chat_jid, path, failed.forwarding_score);
+                return;
+            }
+            if media.kind == MediaKind::Audio && media.filename == "voice_note.ogg" {
+                match std::fs::read(&path) {
+                    Ok(ogg_bytes) => {
+                        self.cache.delete_message_locally(&chat_jid, &msg_id);
+                        self.send_voice_note_message(
+                            chat_jid,
+                            ogg_bytes,
+                            media.duration_secs.unwrap_or(1),
+                            Vec::new(),
+                            reply_to,
+                            media.view_once,
+                        );
+                    }
+                    Err(_) => {
+                        self.toast_banner =
+                            Some(("Cannot resend: failed to read voice note.".to_string(), true, Instant::now()));
+                    }
+                }
+                return;
+            }
+            let caption = media.caption.unwrap_or_else(|| failed.text.clone());
+            self.cache.delete_message_locally(&chat_jid, &msg_id);
+            self.send_file_message(chat_jid, path, caption, failed.forwarding_score, media.view_once);
+            return;
+        }
+
+        if !failed.text.trim().is_empty() {
+            self.cache.delete_message_locally(&chat_jid, &msg_id);
+            self.send_text_message(chat_jid, failed.text, reply_to, Vec::new(), failed.forwarding_score);
+        }
+    }
+
+    fn send_contacts_message(&mut self, chat_jid: String, contacts: Vec<(String, String)>) {
+        if contacts.is_empty() {
+            return;
+        }
+        let own_jid = self.cache.own_jid.clone();
+        let mut built = Vec::with_capacity(contacts.len());
+        for (dname, ph) in &contacts {
+            let (_, sc) = crate::model::build_whatsapp_vcard(
+                dname,
+                ph,
+                (!own_jid.is_empty()).then_some(own_jid.as_str()),
+            );
+            built.push(sc);
+        }
+        let preview = if built.len() == 1 {
+            match built[0].phones.first() {
+                Some(p) => format!("[Contact] {} ({p})", built[0].display_name),
+                None => format!("[Contact] {}", built[0].display_name),
+            }
+        } else {
+            format!(
+                "[Contacts] {} and {} others",
+                built[0].display_name,
+                built.len() - 1
+            )
+        };
+        self.chat_state.unread_divider = None;
+        self.dispatch_mark_chat_read(&chat_jid, false);
+        let was_archived = self
+            .cache
+            .chats
+            .get(&chat_jid)
+            .is_some_and(|c| c.archived);
+        let is_pinned = self.cache.chats.get(&chat_jid).is_some_and(|c| c.pinned);
+        let temp_id = format!("tmp_{}", chrono::Utc::now().timestamp_micros());
+        let msg = ChatMessage {
+            id: temp_id.clone(),
+            chat_jid: chat_jid.clone(),
+            sender_jid: String::new(),
+            sender_name: "You".to_string(),
+            text: preview,
+            timestamp: self.cache.next_outgoing_timestamp(),
+            from_me: true,
+            media: None,
+            status: MessageStatus::Sending,
+            quoted_preview: None,
+            quoted_msg_id: None,
+            reactions: Vec::new(),
+            receipts: Vec::new(),
+            edited: false,
+            deleted: false,
+            starred: false,
+            forwarding_score: 0,
+            poll: None,
+            contacts: built,
+        };
+        self.cache
+            .upsert_message(msg, self.active_chat.as_deref(), false);
+        self.after_local_send(&chat_jid, was_archived, is_pinned);
+        self.cache_dirty = true;
+        let _ = self.cmd_tx.send(UiCommand::SendContacts {
+            chat_jid,
+            temp_id,
+            contacts,
+        });
+    }
+
+    fn send_voice_note_message(
+        &mut self,
+        chat_jid: String,
+        ogg_bytes: Vec<u8>,
+        duration_secs: u32,
+        waveform: Vec<u8>,
+        reply_to: Option<ReplyContext>,
+        view_once: bool,
+    ) {
+        self.chat_state.unread_divider = None;
+        self.dispatch_mark_chat_read(&chat_jid, false);
+        let was_archived = self
+            .cache
+            .chats
+            .get(&chat_jid)
+            .is_some_and(|c| c.archived);
+        let is_pinned = self.cache.chats.get(&chat_jid).is_some_and(|c| c.pinned);
+        let temp_id = format!("tmp_{}", chrono::Utc::now().timestamp_micros());
+        let local_ptt_opt = if view_once {
+            None
+        } else {
+            let local_ptt = self.media_dir.join(format!("ptt_{temp_id}.ogg"));
+            let _ = std::fs::create_dir_all(&self.media_dir);
+            std::fs::write(&local_ptt, &ogg_bytes)
+                .is_ok()
+                .then_some(local_ptt)
+        };
+        let quoted_preview = reply_to.as_ref().map(|r| r.text.clone());
+        let quoted_msg_id = reply_to.as_ref().map(|r| r.msg_id.clone());
+        let msg = ChatMessage {
+            id: temp_id.clone(),
+            chat_jid: chat_jid.clone(),
+            sender_jid: String::new(),
+            sender_name: "You".to_string(),
+            text: String::new(),
+            timestamp: self.cache.next_outgoing_timestamp(),
+            from_me: true,
+            media: Some(MediaAttachment {
+                kind: MediaKind::Audio,
+                filename: "voice_note.ogg".to_string(),
+                mime_type: "audio/ogg; codecs=opus".to_string(),
+                caption: None,
+                local_path: local_ptt_opt,
+                thumbnail_path: None,
+                width: None,
+                height: None,
+                direct_path: None,
+                media_key: None,
+                file_sha256: None,
+                file_enc_sha256: None,
+                file_length: ogg_bytes.len() as u64,
+                view_once,
+                view_once_opened: false,
+                view_once_phone_only: false,
+                duration_secs: Some(duration_secs),
+                video_note: false,
+                gif_playback: false,
+                downloading: false,
+            }),
+            status: MessageStatus::Sending,
+            quoted_preview,
+            quoted_msg_id,
+            reactions: Vec::new(),
+            receipts: Vec::new(),
+            edited: false,
+            deleted: false,
+            starred: false,
+            forwarding_score: 0,
+            poll: None,
+            contacts: Vec::new(),
+        };
+        self.cache
+            .upsert_message(msg, self.active_chat.as_deref(), false);
+        self.after_local_send(&chat_jid, was_archived, is_pinned);
+        self.cache_dirty = true;
+        let _ = self.cmd_tx.send(UiCommand::SendVoiceNote {
+            chat_jid,
+            temp_id,
+            ogg_bytes,
+            duration_secs,
+            waveform,
+            reply_to,
+            view_once,
+        });
     }
 
     fn send_text_message(
@@ -2569,6 +2751,7 @@ impl CinderApp {
             starred: false,
             forwarding_score,
             poll: None,
+            contacts: Vec::new(),
         };
         self.cache
             .upsert_message(msg, self.active_chat.as_deref(), false);
@@ -2611,8 +2794,8 @@ impl CinderApp {
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let is_image = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif");
-        let is_static_image = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp");
+        let is_image = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp");
+        let is_static_image = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp");
         let is_video = matches!(ext.as_str(), "mp4" | "mov" | "webm" | "mkv" | "m4v");
         let is_audio = matches!(ext.as_str(), "mp3" | "ogg" | "opus" | "m4a" | "wav" | "aac");
         let effective_vo = view_once && forwarding_score == 0 && (is_static_image || is_video);
@@ -2681,6 +2864,7 @@ impl CinderApp {
             starred: false,
             forwarding_score,
             poll: None,
+            contacts: Vec::new(),
         };
         self.cache
             .upsert_message(msg, self.active_chat.as_deref(), false);
@@ -2746,6 +2930,7 @@ impl CinderApp {
             starred: false,
             forwarding_score,
             poll: None,
+            contacts: Vec::new(),
         };
         self.cache
             .upsert_message(msg, self.active_chat.as_deref(), false);

@@ -268,6 +268,9 @@ fn main() -> eframe::Result<()> {
             theme_style: cache.prefs.theme_style,
             bubble_style: cache.prefs.bubble_style,
         },
+        sound: cache.prefs.notif_sound,
+        custom_sound_path: cache.prefs.notif_custom_sound_path.clone(),
+        sound_volume: cache.prefs.notif_sound_volume,
     }));
 
     let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel();

@@ -974,6 +974,58 @@ pub fn generate_charcoal_mascot_image(
     ColorImage::from_rgba_unmultiplied([size, size], &rgba)
 }
 
+/// Generates a flat RGBA8 sprite buffer for `style` + `pose`, including cat pupils when applicable.
+pub fn generate_mascot_rgba(
+    style: MascotStyle,
+    pose: CatPose,
+    dark_mode: bool,
+    size: usize,
+) -> Vec<u8> {
+    let img = generate_charcoal_mascot_image(style, pose, dark_mode, size);
+    let mut rgba: Vec<u8> = img.pixels().iter().flat_map(|c| c.to_array()).collect();
+    if style == MascotStyle::Cat && size > 1 {
+        let inv = 2.0 / (size.saturating_sub(1).max(1) as f32);
+        let pupil_col: [f32; 3] = if dark_mode {
+            [250.0, 249.0, 246.0]
+        } else {
+            [20.0, 20.0, 23.0]
+        };
+        let spec = pose.eye_spec();
+        let prx = spec.rx * if pose == CatPose::StartledJump { 0.34 } else { 0.42 };
+        let pry = spec.ry * if pose == CatPose::StartledJump { 0.36 } else { 0.44 };
+        let aa_w = (inv / prx.min(pry)).max(0.02);
+
+        for y in 0..size {
+            let ny = y as f32 * inv - 1.0;
+            for x in 0..size {
+                let nx = x as f32 * inv - 1.0;
+                let mut cov = 0.0_f32;
+                for (cx, cy) in [spec.left_center, spec.right_center] {
+                    let dx = (nx - cx) / prx;
+                    let dy = (ny - cy) / pry;
+                    let r = (dx * dx + dy * dy).sqrt();
+                    let c = ((1.0 + aa_w * 0.5 - r) / aa_w).clamp(0.0, 1.0);
+                    if c > cov {
+                        cov = c;
+                    }
+                }
+                if cov > 0.001 {
+                    let idx = (y * size + x) * 4;
+                    for ch in 0..3 {
+                        let base = rgba[idx + ch] as f32;
+                        rgba[idx + ch] = (base * (1.0 - cov) + pupil_col[ch] * cov)
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
+                    }
+                    let a = ((cov * 255.0).round() as u8).max(rgba[idx + 3]);
+                    rgba[idx + 3] = a;
+                }
+            }
+        }
+    }
+    rgba
+}
+
 /// Generates a square RGBA8 hand-inked charcoal sprite for `pose` with organic stippled edges.
 #[allow(dead_code)]
 pub fn generate_charcoal_cat_image(pose: CatPose, dark_mode: bool, size: usize) -> ColorImage {
@@ -1175,53 +1227,10 @@ mod tests {
             (CatPose::StartledJump, "cat_startled"),
         ];
         let size = 240usize;
-        let inv = 2.0 / (size.saturating_sub(1).max(1) as f32);
-
         for dark_mode in [false, true] {
             let suffix = if dark_mode { "dark" } else { "light" };
-            let pupil_col: [f32; 3] = if dark_mode {
-                [250.0, 249.0, 246.0]
-            } else {
-                [20.0, 20.0, 23.0]
-            };
-
             for (pose, name) in poses {
-                let img = generate_charcoal_cat_image(pose, dark_mode, size);
-                let mut rgba: Vec<u8> = img.pixels().iter().flat_map(|c| c.to_array()).collect();
-
-                let spec = pose.eye_spec();
-                let prx = spec.rx * if pose == CatPose::StartledJump { 0.34 } else { 0.42 };
-                let pry = spec.ry * if pose == CatPose::StartledJump { 0.36 } else { 0.44 };
-                let aa_w = (inv / prx.min(pry)).max(0.02);
-
-                for y in 0..size {
-                    let ny = y as f32 * inv - 1.0;
-                    for x in 0..size {
-                        let nx = x as f32 * inv - 1.0;
-                        let mut cov = 0.0_f32;
-                        for (cx, cy) in [spec.left_center, spec.right_center] {
-                            let dx = (nx - cx) / prx;
-                            let dy = (ny - cy) / pry;
-                            let r = (dx * dx + dy * dy).sqrt();
-                            let c = ((1.0 + aa_w * 0.5 - r) / aa_w).clamp(0.0, 1.0);
-                            if c > cov {
-                                cov = c;
-                            }
-                        }
-                        if cov > 0.001 {
-                            let idx = (y * size + x) * 4;
-                            for ch in 0..3 {
-                                let base = rgba[idx + ch] as f32;
-                                rgba[idx + ch] = (base * (1.0 - cov) + pupil_col[ch] * cov)
-                                    .round()
-                                    .clamp(0.0, 255.0) as u8;
-                            }
-                            let a = ((cov * 255.0).round() as u8).max(rgba[idx + 3]);
-                            rgba[idx + 3] = a;
-                        }
-                    }
-                }
-
+                let rgba = generate_mascot_rgba(MascotStyle::Cat, pose, dark_mode, size);
                 let out_path = out_dir.join(format!("{name}_{suffix}.png"));
                 image::save_buffer(
                     &out_path,

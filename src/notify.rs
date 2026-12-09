@@ -1,5 +1,8 @@
-use crate::model::NotifyTheme;
-use crate::prefs::{BubbleStyle, ThemeStyle};
+use crate::model::{NotifySoundConfig, NotifyTheme};
+use crate::prefs::{BubbleStyle, MascotStyle, ThemeStyle};
+use crate::tray::generate_app_icon_rgba;
+use crate::ui::bubble_style::resolve_bubble_visual;
+use crate::ui::mascot::{CatPose, generate_mascot_rgba};
 use crate::ui::theme::WaPalette;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,13 +19,115 @@ pub struct NotifyColors {
     pub muted: [u8; 3],
 }
 
+fn rel_lum_rgb(c: [u8; 3]) -> f32 {
+    fn ch(v: u8) -> f32 {
+        let s = v as f32 / 255.0;
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    0.2126 * ch(c[0]) + 0.7152 * ch(c[1]) + 0.0722 * ch(c[2])
+}
+
+fn contrast_rgb(a: [u8; 3], b: [u8; 3]) -> f32 {
+    let la = rel_lum_rgb(a);
+    let lb = rel_lum_rgb(b);
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+fn ensure_contrast_rgb(fg: [u8; 3], bg: [u8; 3], fallback: [u8; 3], min_ratio: f32) -> [u8; 3] {
+    if contrast_rgb(fg, bg) >= min_ratio {
+        return fg;
+    }
+    for step in 1..=10 {
+        let t = step as f32 / 10.0;
+        let cand = [
+            (fg[0] as f32 * (1.0 - t) + fallback[0] as f32 * t).round() as u8,
+            (fg[1] as f32 * (1.0 - t) + fallback[1] as f32 * t).round() as u8,
+            (fg[2] as f32 * (1.0 - t) + fallback[2] as f32 * t).round() as u8,
+        ];
+        if contrast_rgb(cand, bg) >= min_ratio {
+            return cand;
+        }
+    }
+    fallback
+}
+
+pub fn resolve_notify_corner_radius(style: BubbleStyle) -> i32 {
+    match style {
+        BubbleStyle::Default => 12,
+        BubbleStyle::SketchNote => 14,
+        BubbleStyle::BoneSkull => 15,
+        BubbleStyle::CharcoalCat => 16,
+        BubbleStyle::Ladybug => 17,
+        BubbleStyle::Blossom => 18,
+    }
+}
+
 pub fn resolve_notify_colors(theme: NotifyTheme) -> NotifyColors {
     let pal = WaPalette::for_style(theme.theme_style, theme.dark_mode);
-    let accent_c = match theme.bubble_style {
-        BubbleStyle::Ladybug => [0xC9, 0x2A, 0x32],
+    if theme.bubble_style == BubbleStyle::Default {
+        let accent_c = match theme.theme_style {
+            ThemeStyle::IMessage => [pal.accent.r(), pal.accent.g(), pal.accent.b()],
+            ThemeStyle::SkullIcon => {
+                if theme.dark_mode {
+                    [pal.accent_text.r(), pal.accent_text.g(), pal.accent_text.b()]
+                } else {
+                    [pal.accent.r(), pal.accent.g(), pal.accent.b()]
+                }
+            }
+        };
+        return NotifyColors {
+            bg: [pal.bg_surface.r(), pal.bg_surface.g(), pal.bg_surface.b()],
+            border: [pal.divider.r(), pal.divider.g(), pal.divider.b()],
+            accent: accent_c,
+            title: [pal.text_primary.r(), pal.text_primary.g(), pal.text_primary.b()],
+            body: [pal.text_muted.r(), pal.text_muted.g(), pal.text_muted.b()],
+            muted: [pal.text_muted.r(), pal.text_muted.g(), pal.text_muted.b()],
+        };
+    }
+
+    let vis = resolve_bubble_visual(theme.bubble_style, &pal, true);
+    let bg = [vis.bg.r(), vis.bg.g(), vis.bg.b()];
+    let title = ensure_contrast_rgb(
+        [vis.text.r(), vis.text.g(), vis.text.b()],
+        bg,
+        if rel_lum_rgb(bg) < 0.25 {
+            [0xFF, 0xFF, 0xFF]
+        } else {
+            [0x14, 0x15, 0x18]
+        },
+        4.5,
+    );
+    let body = ensure_contrast_rgb(
+        [vis.meta.r(), vis.meta.g(), vis.meta.b()],
+        bg,
+        title,
+        4.5,
+    );
+    let border = match theme.bubble_style {
+        BubbleStyle::BoneSkull => {
+            if theme.dark_mode {
+                [0x28, 0x2A, 0x30]
+            } else {
+                [0x48, 0x4B, 0x55]
+            }
+        }
+        _ => [vis.stroke.color.r(), vis.stroke.color.g(), vis.stroke.color.b()],
+    };
+    let accent = match theme.bubble_style {
+        BubbleStyle::Ladybug => {
+            if theme.dark_mode {
+                [0x74, 0xC9, 0x89]
+            } else {
+                [0x4E, 0xB3, 0x67]
+            }
+        }
         BubbleStyle::Blossom => {
             if theme.dark_mode {
-                [0xE8, 0x8F, 0xB1]
+                [0xF5, 0x9E, 0xBC]
             } else {
                 [0xC2, 0x55, 0x7D]
             }
@@ -36,37 +141,830 @@ pub fn resolve_notify_colors(theme: NotifyTheme) -> NotifyColors {
         }
         BubbleStyle::CharcoalCat => {
             if theme.dark_mode {
-                [0xD9, 0xCE, 0xBE]
+                [0xF2, 0x9C, 0x8B]
             } else {
-                [0xB8, 0x4A, 0x18]
+                [0xE0, 0x6D, 0x58]
             }
         }
-        BubbleStyle::BoneSkull => {
-            if theme.dark_mode {
-                [0xEC, 0xE8, 0xDE]
-            } else {
-                [0x18, 0x19, 0x1C]
-            }
-        }
-        BubbleStyle::Default => match theme.theme_style {
-            ThemeStyle::IMessage => [pal.accent.r(), pal.accent.g(), pal.accent.b()],
-            ThemeStyle::SkullIcon => {
-                if theme.dark_mode {
-                    [pal.accent_text.r(), pal.accent_text.g(), pal.accent_text.b()]
-                } else {
-                    [pal.accent.r(), pal.accent.g(), pal.accent.b()]
-                }
-            }
-        },
+        BubbleStyle::BoneSkull => [0xD9, 0x4E, 0x52],
+        BubbleStyle::Default => unreachable!(),
     };
     NotifyColors {
-        bg: [pal.bg_surface.r(), pal.bg_surface.g(), pal.bg_surface.b()],
-        border: [pal.divider.r(), pal.divider.g(), pal.divider.b()],
-        accent: accent_c,
-        title: [pal.text_primary.r(), pal.text_primary.g(), pal.text_primary.b()],
-        body: [pal.text_muted.r(), pal.text_muted.g(), pal.text_muted.b()],
-        muted: [pal.text_muted.r(), pal.text_muted.g(), pal.text_muted.b()],
+        bg,
+        border,
+        accent,
+        title,
+        body,
+        muted: body,
     }
+}
+
+struct ToastCanvas {
+    w: i32,
+    h: i32,
+    bgra: Vec<u8>,
+}
+
+impl ToastCanvas {
+    fn new(w: i32, h: i32, fill: [u8; 3]) -> Self {
+        let w = w.max(1);
+        let h = h.max(1);
+        let mut bgra = Vec::with_capacity((w * h * 4) as usize);
+        for _ in 0..(w * h) {
+            bgra.push(fill[2]);
+            bgra.push(fill[1]);
+            bgra.push(fill[0]);
+            bgra.push(255);
+        }
+        Self { w, h, bgra }
+    }
+
+    fn blend_px(&mut self, x: i32, y: i32, rgb: [u8; 3], cov: f32) {
+        if x < 0 || y < 0 || x >= self.w || y >= self.h || cov <= 0.001 {
+            return;
+        }
+        let a = cov.clamp(0.0, 1.0);
+        let inv = 1.0 - a;
+        let idx = ((y * self.w + x) * 4) as usize;
+        self.bgra[idx] = (self.bgra[idx] as f32 * inv + rgb[2] as f32 * a)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        self.bgra[idx + 1] = (self.bgra[idx + 1] as f32 * inv + rgb[1] as f32 * a)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        self.bgra[idx + 2] = (self.bgra[idx + 2] as f32 * inv + rgb[0] as f32 * a)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        self.bgra[idx + 3] = 255;
+    }
+
+    fn rounded_box_sdf(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32, r: f32) -> f32 {
+        let cx = (x0 + x1) * 0.5;
+        let cy = (y0 + y1) * 0.5;
+        let hw = ((x1 - x0) * 0.5 - r).max(0.0);
+        let hh = ((y1 - y0) * 0.5 - r).max(0.0);
+        let qx = (px - cx).abs() - hw;
+        let qy = (py - cy).abs() - hh;
+        qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+    }
+
+    fn apply_rounded_card_border(&mut self, radius: f32, border: [u8; 3], stroke_w: f32) {
+        let w_f = self.w as f32;
+        let h_f = self.h as f32;
+        let half = stroke_w * 0.5;
+        for y in 0..self.h {
+            let py = y as f32 + 0.5;
+            for x in 0..self.w {
+                let px = x as f32 + 0.5;
+                let d = Self::rounded_box_sdf(px, py, 0.5, 0.5, w_f - 0.5, h_f - 0.5, radius);
+                let stroke_cov = if d >= -half {
+                    ((d + half + 0.75) / 1.5).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                if stroke_cov > 0.001 {
+                    self.blend_px(x, y, border, stroke_cov);
+                }
+            }
+        }
+    }
+
+    fn stroke_rounded_rect(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        radius: f32,
+        color: [u8; 3],
+        stroke_w: f32,
+        alpha: f32,
+    ) {
+        let min_x = (x0 - stroke_w - 2.0).floor().max(0.0) as i32;
+        let min_y = (y0 - stroke_w - 2.0).floor().max(0.0) as i32;
+        let max_x = (x1 + stroke_w + 2.0).ceil().min((self.w - 1) as f32) as i32;
+        let max_y = (y1 + stroke_w + 2.0).ceil().min((self.h - 1) as f32) as i32;
+        let half = stroke_w * 0.5;
+        for y in min_y..=max_y {
+            let py = y as f32 + 0.5;
+            for x in min_x..=max_x {
+                let px = x as f32 + 0.5;
+                let d = Self::rounded_box_sdf(px, py, x0, y0, x1, y1, radius).abs();
+                let cov = ((half + 0.65 - d) / 1.3).clamp(0.0, 1.0) * alpha;
+                self.blend_px(x, y, color, cov);
+            }
+        }
+    }
+
+    fn fill_rounded_rect(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        radius: f32,
+        color: [u8; 3],
+        alpha: f32,
+    ) {
+        let min_x = (x0 - 2.0).floor().max(0.0) as i32;
+        let min_y = (y0 - 2.0).floor().max(0.0) as i32;
+        let max_x = (x1 + 2.0).ceil().min((self.w - 1) as f32) as i32;
+        let max_y = (y1 + 2.0).ceil().min((self.h - 1) as f32) as i32;
+        for y in min_y..=max_y {
+            let py = y as f32 + 0.5;
+            for x in min_x..=max_x {
+                let px = x as f32 + 0.5;
+                let d = Self::rounded_box_sdf(px, py, x0, y0, x1, y1, radius);
+                let cov = ((0.65 - d) / 1.3).clamp(0.0, 1.0) * alpha;
+                self.blend_px(x, y, color, cov);
+            }
+        }
+    }
+
+    fn fill_circle(&mut self, cx: f32, cy: f32, r: f32, color: [u8; 3], alpha: f32) {
+        if r <= 0.0 || alpha <= 0.001 {
+            return;
+        }
+        let min_x = (cx - r - 2.0).floor().max(0.0) as i32;
+        let min_y = (cy - r - 2.0).floor().max(0.0) as i32;
+        let max_x = (cx + r + 2.0).ceil().min((self.w - 1) as f32) as i32;
+        let max_y = (cy + r + 2.0).ceil().min((self.h - 1) as f32) as i32;
+        for y in min_y..=max_y {
+            let dy = y as f32 + 0.5 - cy;
+            for x in min_x..=max_x {
+                let dx = x as f32 + 0.5 - cx;
+                let dist = dx.hypot(dy);
+                let cov = ((r + 0.6 - dist) / 1.2).clamp(0.0, 1.0) * alpha;
+                self.blend_px(x, y, color, cov);
+            }
+        }
+    }
+
+    fn stroke_circle(&mut self, cx: f32, cy: f32, r: f32, color: [u8; 3], stroke_w: f32, alpha: f32) {
+        if r <= 0.0 || stroke_w <= 0.0 || alpha <= 0.001 {
+            return;
+        }
+        let half = stroke_w * 0.5;
+        let pad = r + half + 2.0;
+        let min_x = (cx - pad).floor().max(0.0) as i32;
+        let min_y = (cy - pad).floor().max(0.0) as i32;
+        let max_x = (cx + pad).ceil().min((self.w - 1) as f32) as i32;
+        let max_y = (cy + pad).ceil().min((self.h - 1) as f32) as i32;
+        for y in min_y..=max_y {
+            let dy = y as f32 + 0.5 - cy;
+            for x in min_x..=max_x {
+                let dx = x as f32 + 0.5 - cx;
+                let d = (dx.hypot(dy) - r).abs();
+                let cov = ((half + 0.6 - d) / 1.2).clamp(0.0, 1.0) * alpha;
+                self.blend_px(x, y, color, cov);
+            }
+        }
+    }
+
+    fn draw_segment(
+        &mut self,
+        ax: f32,
+        ay: f32,
+        bx: f32,
+        by: f32,
+        width: f32,
+        color: [u8; 3],
+        alpha: f32,
+    ) {
+        let half = width * 0.5;
+        let pad = half + 2.0;
+        let min_x = (ax.min(bx) - pad).floor().max(0.0) as i32;
+        let min_y = (ay.min(by) - pad).floor().max(0.0) as i32;
+        let max_x = (ax.max(bx) + pad).ceil().min((self.w - 1) as f32) as i32;
+        let max_y = (ay.max(by) + pad).ceil().min((self.h - 1) as f32) as i32;
+        let vx = bx - ax;
+        let vy = by - ay;
+        let len_sq = vx * vx + vy * vy;
+        for y in min_y..=max_y {
+            let py = y as f32 + 0.5;
+            for x in min_x..=max_x {
+                let px = x as f32 + 0.5;
+                let t = if len_sq > 1e-6 {
+                    (((px - ax) * vx + (py - ay) * vy) / len_sq).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let dist = (px - (ax + vx * t)).hypot(py - (ay + vy * t));
+                let cov = ((half + 0.6 - dist) / 1.2).clamp(0.0, 1.0) * alpha;
+                self.blend_px(x, y, color, cov);
+            }
+        }
+    }
+
+    fn draw_polyline(&mut self, pts: &[(f32, f32)], width: f32, color: [u8; 3], alpha: f32) {
+        for win in pts.windows(2) {
+            self.draw_segment(win[0].0, win[0].1, win[1].0, win[1].1, width, color, alpha);
+        }
+    }
+
+    fn draw_four_point_star(&mut self, cx: f32, cy: f32, radius: f32, color: [u8; 3], alpha: f32) {
+        let w = radius * 0.28;
+        let min_x = (cx - radius - 1.5).floor().max(0.0) as i32;
+        let min_y = (cy - radius - 1.5).floor().max(0.0) as i32;
+        let max_x = (cx + radius + 1.5).ceil().min((self.w - 1) as f32) as i32;
+        let max_y = (cy + radius + 1.5).ceil().min((self.h - 1) as f32) as i32;
+        for y in min_y..=max_y {
+            let dy = (y as f32 + 0.5 - cy).abs();
+            for x in min_x..=max_x {
+                let dx = (x as f32 + 0.5 - cx).abs();
+                let d_v = (dx / w + dy / radius) - 1.0;
+                let d_h = (dx / radius + dy / w) - 1.0;
+                let d = d_v.min(d_h) * w.min(radius);
+                let cov = ((0.6 - d) / 1.2).clamp(0.0, 1.0) * alpha;
+                self.blend_px(x, y, color, cov);
+            }
+        }
+    }
+
+    fn blit_rgba(&mut self, dx: i32, dy: i32, src_w: i32, src_h: i32, rgba: &[u8]) {
+        if src_w <= 0 || src_h <= 0 || rgba.len() < (src_w * src_h * 4) as usize {
+            return;
+        }
+        for sy in 0..src_h {
+            let ty = dy + sy;
+            if ty < 0 || ty >= self.h {
+                continue;
+            }
+            for sx in 0..src_w {
+                let tx = dx + sx;
+                if tx < 0 || tx >= self.w {
+                    continue;
+                }
+                let sidx = ((sy * src_w + sx) * 4) as usize;
+                let a = rgba[sidx + 3];
+                if a > 0 {
+                    self.blend_px(
+                        tx,
+                        ty,
+                        [rgba[sidx], rgba[sidx + 1], rgba[sidx + 2]],
+                        a as f32 / 255.0,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn draw_toast_mini_bone(
+    c: &mut ToastCanvas,
+    cx: f32,
+    cy: f32,
+    scale: f32,
+    angle_rad: f32,
+    fill: [u8; 3],
+    outline: [u8; 3],
+) {
+    let (sin_a, cos_a) = angle_rad.sin_cos();
+    let pt = |dx: f32, dy: f32| -> (f32, f32) {
+        (
+            cx + (dx * cos_a - dy * sin_a) * scale,
+            cy + (dx * sin_a + dy * cos_a) * scale,
+        )
+    };
+    let (ax, ay) = pt(-3.6, 0.0);
+    let (bx, by) = pt(3.6, 0.0);
+    c.draw_segment(ax, ay, bx, by, 3.0 * scale, outline, 1.0);
+    c.draw_segment(ax, ay, bx, by, 1.9 * scale, fill, 1.0);
+    for &(kx, ky) in &[(-4.2, -1.2), (-4.2, 1.2), (4.2, -1.2), (4.2, 1.2)] {
+        let (px, py) = pt(kx, ky);
+        c.fill_circle(px, py, 1.55 * scale, fill, 1.0);
+        c.stroke_circle(px, py, 1.55 * scale, outline, 0.75 * scale, 1.0);
+    }
+    let (iax, iay) = pt(-3.3, 0.0);
+    let (ibx, iby) = pt(3.3, 0.0);
+    c.draw_segment(iax, iay, ibx, iby, 1.8 * scale, fill, 1.0);
+}
+
+fn draw_toast_cat_paw(
+    c: &mut ToastCanvas,
+    cx: f32,
+    cy: f32,
+    scale: f32,
+    fill: [u8; 3],
+    outline: [u8; 3],
+) {
+    let main_r = 2.55 * scale;
+    c.fill_circle(cx, cy + 0.9 * scale, main_r, fill, 1.0);
+    c.stroke_circle(cx, cy + 0.9 * scale, main_r, outline, 0.75 * scale, 1.0);
+    for (dx, dy, r) in [
+        (-2.5 * scale, -1.9 * scale, 1.08 * scale),
+        (0.0, -2.75 * scale, 1.15 * scale),
+        (2.5 * scale, -1.9 * scale, 1.08 * scale),
+    ] {
+        c.fill_circle(cx + dx, cy + dy, r, fill, 1.0);
+        c.stroke_circle(cx + dx, cy + dy, r, outline, 0.65 * scale, 1.0);
+    }
+}
+
+fn draw_toast_yarn_ball(
+    c: &mut ToastCanvas,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    base_col: [u8; 3],
+    line_col: [u8; 3],
+    tail_dir: f32,
+) {
+    c.fill_circle(cx, cy, r, base_col, 1.0);
+    c.stroke_circle(cx, cy, r, line_col, 0.95, 1.0);
+    c.draw_polyline(
+        &[
+            (cx - r * 0.72, cy - r * 0.28),
+            (cx - r * 0.1, cy - r * 0.62),
+            (cx + r * 0.72, cy - r * 0.15),
+        ],
+        0.8,
+        line_col,
+        0.85,
+    );
+    c.draw_polyline(
+        &[
+            (cx - r * 0.68, cy + r * 0.25),
+            (cx + r * 0.05, cy - r * 0.08),
+            (cx + r * 0.68, cy + r * 0.35),
+        ],
+        0.8,
+        line_col,
+        0.85,
+    );
+    c.draw_segment(
+        cx - r * 0.35,
+        cy + r * 0.68,
+        cx + r * 0.35,
+        cy + r * 0.65,
+        0.75,
+        line_col,
+        0.75,
+    );
+    c.draw_polyline(
+        &[
+            (cx + tail_dir * r * 0.85, cy + r * 0.55),
+            (cx + tail_dir * (r + 3.2), cy + r * 0.95),
+            (cx + tail_dir * (r + 6.4), cy + r * 0.45),
+        ],
+        0.9,
+        base_col,
+        1.0,
+    );
+}
+
+fn draw_toast_kawaii_daisy(
+    c: &mut ToastCanvas,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    petal_col: [u8; 3],
+    center_col: [u8; 3],
+    outline_col: [u8; 3],
+    rot: f32,
+) {
+    let petal_r = radius * 0.44;
+    let orbit = radius * 0.62;
+    for i in 0..5usize {
+        let a = (i as f32) * std::f32::consts::TAU / 5.0 + rot;
+        let px = cx + a.cos() * orbit;
+        let py = cy + a.sin() * orbit;
+        c.fill_circle(px, py, petal_r, petal_col, 1.0);
+        c.stroke_circle(px, py, petal_r, outline_col, 0.6, 0.75);
+    }
+    c.fill_circle(cx, cy, radius * 0.36, center_col, 1.0);
+    c.fill_circle(
+        cx - radius * 0.11,
+        cy - radius * 0.11,
+        (radius * 0.10).max(0.5),
+        [255, 255, 255],
+        0.82,
+    );
+}
+
+fn draw_toast_cute_ladybug(c: &mut ToastCanvas, cx: f32, cy: f32, scale: f32, angle_rad: f32) {
+    let beetle_ink = [0x20, 0x10, 0x14];
+    let shell_red = [0xF5, 0x33, 0x3E];
+    let blush = [0xFF, 0x8F, 0xA3];
+    let shell_r = 7.6 * scale;
+    let (sin_a, cos_a) = angle_rad.sin_cos();
+    let pt = |dx: f32, dy: f32| -> (f32, f32) {
+        (
+            cx + (dx * cos_a - dy * sin_a) * scale,
+            cy + (dx * sin_a + dy * cos_a) * scale,
+        )
+    };
+
+    for side in [-1.0_f32, 1.0_f32] {
+        for &dy in &[-2.5_f32, 0.7, 3.8] {
+            c.draw_polyline(
+                &[
+                    pt(side * 7.0, dy),
+                    pt(side * 9.1, dy - 0.7),
+                    pt(side * 10.3, dy + 1.2),
+                ],
+                1.05 * scale,
+                beetle_ink,
+                1.0,
+            );
+        }
+    }
+
+    let head_y = -6.4_f32;
+    for side in [-1.0_f32, 1.0_f32] {
+        let a0 = pt(side * 1.2, head_y - 2.6);
+        let a1 = pt(side * 2.5, head_y - 4.3);
+        let a2 = pt(side * 3.8, head_y - 5.0);
+        c.draw_polyline(&[a0, a1, a2], 0.95 * scale, beetle_ink, 1.0);
+        c.fill_circle(a2.0, a2.1, 1.0 * scale, beetle_ink, 1.0);
+    }
+    let head = pt(0.0, head_y);
+    c.fill_circle(head.0, head.1, 3.8 * scale, beetle_ink, 1.0);
+    for side in [-1.0_f32, 1.0_f32] {
+        let eye_w = pt(side * 1.45, head_y - 0.6);
+        let eye_p = pt(side * 1.45, head_y - 0.5);
+        let cheek = pt(side * 2.4, head_y + 0.7);
+        c.fill_circle(eye_w.0, eye_w.1, 1.1 * scale, [255, 255, 255], 1.0);
+        c.fill_circle(eye_p.0, eye_p.1, 0.52 * scale, beetle_ink, 1.0);
+        c.fill_circle(cheek.0, cheek.1, 0.75 * scale, blush, 1.0);
+    }
+
+    c.fill_circle(cx, cy, shell_r, shell_red, 1.0);
+    c.stroke_circle(cx, cy, shell_r, beetle_ink, 1.25 * scale, 1.0);
+
+    c.draw_polyline(
+        &[pt(-3.6, -5.6), pt(0.0, -4.3), pt(3.6, -5.6)],
+        1.1 * scale,
+        beetle_ink,
+        1.0,
+    );
+    let sp0 = pt(0.0, -4.3);
+    let sp1 = pt(0.0, 7.0);
+    c.draw_segment(sp0.0, sp0.1, sp1.0, sp1.1, 1.15 * scale, beetle_ink, 1.0);
+    c.draw_polyline(
+        &[pt(-1.4, 7.4), pt(0.0, 6.1), pt(1.4, 7.4)],
+        1.0 * scale,
+        beetle_ink,
+        1.0,
+    );
+    for side in [-1.0_f32, 1.0_f32] {
+        let s1 = pt(side * 3.5, -1.4);
+        let s2 = pt(side * 2.8, 3.2);
+        c.fill_circle(s1.0, s1.1, 1.65 * scale, beetle_ink, 1.0);
+        c.fill_circle(s2.0, s2.1, 1.35 * scale, beetle_ink, 1.0);
+    }
+
+    let sh1 = pt(-4.3, -3.9);
+    let sh2 = pt(-2.9, -4.7);
+    c.fill_circle(sh1.0, sh1.1, 1.2 * scale, [255, 255, 255], 0.80);
+    c.fill_circle(sh2.0, sh2.1, 0.65 * scale, [255, 255, 255], 0.72);
+}
+
+fn draw_toast_sakura_blossom(
+    c: &mut ToastCanvas,
+    cx: f32,
+    cy: f32,
+    scale: f32,
+    petal_col: [u8; 3],
+    leaf_col: [u8; 3],
+    center_gold: [u8; 3],
+    rot: f32,
+    with_leaves: bool,
+) {
+    if with_leaves {
+        c.fill_circle(cx - 5.5 * scale, cy + 1.8 * scale, 2.2 * scale, leaf_col, 1.0);
+        c.fill_circle(cx + 5.5 * scale, cy + 1.8 * scale, 2.2 * scale, leaf_col, 1.0);
+    }
+    for idx in 0..5usize {
+        let ang = (idx as f32) * std::f32::consts::TAU / 5.0 + rot;
+        c.fill_circle(
+            cx + ang.cos() * 4.0 * scale,
+            cy + ang.sin() * 4.0 * scale,
+            2.65 * scale,
+            petal_col,
+            1.0,
+        );
+    }
+    c.fill_circle(cx, cy, 1.9 * scale, center_gold, 1.0);
+    c.fill_circle(cx - 0.55 * scale, cy - 0.55 * scale, 0.55 * scale, [255, 255, 255], 0.78);
+}
+
+pub(crate) fn render_toast_card_bgra(w: i32, h: i32, dpi: i32, theme: NotifyTheme) -> Vec<u8> {
+    let s = dpi.max(72) as f32 / 96.0;
+    let colors = resolve_notify_colors(theme);
+    let dark = theme.dark_mode;
+    let bg_is_dark = rel_lum_rgb(colors.bg) < 0.25;
+    let radius = resolve_notify_corner_radius(theme.bubble_style) as f32 * s;
+    let mut canvas = ToastCanvas::new(w, h, colors.bg);
+
+    match theme.bubble_style {
+        BubbleStyle::Default => {
+            let stripe_w = (4.0 * s).max(3.0);
+            canvas.fill_rounded_rect(
+                6.0 * s,
+                10.0 * s,
+                6.0 * s + stripe_w,
+                h as f32 - 10.0 * s,
+                stripe_w * 0.5,
+                colors.accent,
+                1.0,
+            );
+            let icon_sz = ((40.0 * s).round() as i32).max(24);
+            let (rgba, iw, ih) = generate_app_icon_rgba(icon_sz as u32, false);
+            canvas.blit_rgba(
+                (14.0 * s + stripe_w).round() as i32,
+                (h - icon_sz) / 2,
+                iw as i32,
+                ih as i32,
+                &rgba,
+            );
+            canvas.apply_rounded_card_border(radius, colors.border, (1.0 * s).max(1.0));
+        }
+        BubbleStyle::BoneSkull => {
+            let bone = [0xF7, 0xF3, 0xE8];
+            let ink = [0x18, 0x19, 0x1D];
+            let outline = if bg_is_dark { ink } else { [0x28, 0x2A, 0x30] };
+            let ember = [0xD9, 0x4E, 0x52];
+            let spark = if bg_is_dark {
+                [0xE8, 0xE2, 0xD2]
+            } else {
+                [0x64, 0x66, 0x70]
+            };
+
+            let inner_frame = if bg_is_dark { bone } else { ink };
+            canvas.stroke_rounded_rect(
+                4.0 * s,
+                4.0 * s,
+                w as f32 - 4.0 * s,
+                h as f32 - 4.0 * s,
+                (radius - 3.0 * s).max(4.0),
+                inner_frame,
+                (0.9 * s).max(0.8),
+                0.22,
+            );
+
+            // Hero BoneSkull sprite + diagonal bone behind shoulder
+            draw_toast_mini_bone(
+                &mut canvas,
+                50.0 * s,
+                56.0 * s,
+                1.18 * s,
+                0.62,
+                bone,
+                outline,
+            );
+            let sprite_sz = ((48.0 * s).round() as i32).max(28);
+            let skull_rgba = generate_mascot_rgba(
+                MascotStyle::Skull,
+                CatPose::ChillLounge,
+                bg_is_dark,
+                sprite_sz as usize,
+            );
+            canvas.blit_rgba(
+                (35.0 * s).round() as i32 - sprite_sz / 2,
+                (44.0 * s).round() as i32 - sprite_sz / 2,
+                sprite_sz,
+                sprite_sz,
+                &skull_rgba,
+            );
+
+            // Bottom-left crossed mini bones + 4-point editorial star + ember beads
+            draw_toast_mini_bone(&mut canvas, 24.0 * s, 80.5 * s, 0.85 * s, 0.50, bone, outline);
+            draw_toast_mini_bone(&mut canvas, 24.0 * s, 80.5 * s, 0.85 * s, -0.50, bone, outline);
+            canvas.draw_four_point_star(38.0 * s, 80.5 * s, 3.6 * s, spark, 0.95);
+            canvas.fill_circle(45.5 * s, 81.2 * s, 1.7 * s, ember, 1.0);
+            canvas.fill_circle(51.0 * s, 81.2 * s, 1.2 * s, bone, 0.9);
+
+            // Bottom-right bone charm + sparkle + ember accent
+            draw_toast_mini_bone(&mut canvas, w as f32 - 36.0 * s, 80.5 * s, 0.78 * s, -0.35, bone, outline);
+            canvas.draw_four_point_star(w as f32 - 22.0 * s, 79.8 * s, 3.1 * s, spark, 0.95);
+            canvas.fill_circle(w as f32 - 14.5 * s, 80.5 * s, 1.5 * s, ember, 1.0);
+
+            canvas.apply_rounded_card_border(radius, colors.border, (1.6 * s).max(1.2));
+        }
+        BubbleStyle::CharcoalCat => {
+            let ink = if dark {
+                [0xEF, 0xEC, 0xE4]
+            } else {
+                [0x1E, 0x1B, 0x18]
+            };
+            let paw_fill = if dark {
+                [0xE8, 0xB8, 0xA8]
+            } else {
+                [0x2F, 0x2A, 0x25]
+            };
+            let yarn_col = if dark {
+                [0xF2, 0x9C, 0x8B]
+            } else {
+                [0xE0, 0x6D, 0x58]
+            };
+            let gold_spark = if dark {
+                [0xF5, 0xCA, 0x6A]
+            } else {
+                [0xDF, 0x9D, 0x28]
+            };
+            let outline = if dark {
+                [0x18, 0x16, 0x14]
+            } else {
+                [0xFF, 0xFA, 0xF2]
+            };
+
+            let sprite_sz = ((48.0 * s).round() as i32).max(28);
+            let cat_rgba = generate_mascot_rgba(
+                MascotStyle::Cat,
+                CatPose::GuardPeek,
+                bg_is_dark,
+                sprite_sz as usize,
+            );
+            canvas.blit_rgba(
+                (35.0 * s).round() as i32 - sprite_sz / 2,
+                (44.0 * s).round() as i32 - sprite_sz / 2,
+                sprite_sz,
+                sprite_sz,
+                &cat_rgba,
+            );
+            for dx_off in [-8.0_f32, 8.0] {
+                canvas.fill_circle((35.0 + dx_off) * s, 63.0 * s, 2.2 * s, ink, 1.0);
+                canvas.stroke_circle((35.0 + dx_off) * s, 63.0 * s, 2.2 * s, outline, 0.8 * s, 1.0);
+            }
+
+            // Curled charcoal tail + yarn ball + paw steps along bottom-left
+            canvas.draw_polyline(
+                &[
+                    (17.0 * s, 82.0 * s),
+                    (11.5 * s, 83.2 * s),
+                    (8.8 * s, 79.0 * s),
+                    (10.8 * s, 74.5 * s),
+                ],
+                2.7 * s,
+                ink,
+                1.0,
+            );
+            draw_toast_yarn_ball(&mut canvas, 25.0 * s, 81.5 * s, 4.6 * s, yarn_col, ink, 1.0);
+            draw_toast_cat_paw(&mut canvas, 39.0 * s, 80.5 * s, 0.85 * s, paw_fill, outline);
+            draw_toast_cat_paw(&mut canvas, 50.0 * s, 81.5 * s, 0.68 * s, paw_fill, outline);
+
+            // Bottom-right kitty paw charm + gold sparkle
+            draw_toast_cat_paw(&mut canvas, w as f32 - 30.0 * s, 80.5 * s, 0.82 * s, paw_fill, outline);
+            canvas.draw_four_point_star(w as f32 - 19.0 * s, 79.5 * s, 3.1 * s, gold_spark, 1.0);
+            canvas.fill_circle(w as f32 - 13.5 * s, 80.8 * s, 1.3 * s, yarn_col, 1.0);
+
+            canvas.apply_rounded_card_border(radius, colors.border, (1.6 * s).max(1.2));
+        }
+        BubbleStyle::Ladybug => {
+            let sprout = if dark {
+                [0x74, 0xC9, 0x89]
+            } else {
+                [0x4E, 0xB3, 0x67]
+            };
+            let sprout_dark = if dark {
+                [0x36, 0x6E, 0x45]
+            } else {
+                [0x2B, 0x6E, 0x3C]
+            };
+            let daisy_white = [0xFF, 0xFA, 0xF4];
+            let daisy_pink = [0xFF, 0xD2, 0xE0];
+            let daisy_cream = [0xFF, 0xF1, 0xC6];
+            let daisy_center = [0xFA, 0xC6, 0x48];
+
+            // Top-left floral sprig
+            canvas.fill_circle(16.0 * s, 11.5 * s, 2.5 * s, sprout, 1.0);
+            canvas.fill_circle(25.5 * s, 11.2 * s, 2.1 * s, sprout, 1.0);
+            draw_toast_kawaii_daisy(&mut canvas, 20.5 * s, 11.2 * s, 3.6 * s, daisy_white, daisy_center, sprout_dark, 0.25);
+            draw_toast_kawaii_daisy(&mut canvas, 29.0 * s, 12.0 * s, 2.8 * s, daisy_pink, daisy_center, sprout_dark, -0.15);
+
+            // Hero spotted ladybug perched on a clover leaf + daisies on left
+            canvas.fill_circle(26.0 * s, 50.0 * s, 6.2 * s, sprout, 0.95);
+            canvas.stroke_circle(26.0 * s, 50.0 * s, 6.2 * s, sprout_dark, 1.0 * s, 0.85);
+            canvas.fill_circle(45.0 * s, 39.0 * s, 5.2 * s, sprout, 0.95);
+            draw_toast_kawaii_daisy(&mut canvas, 48.0 * s, 35.0 * s, 5.0 * s, daisy_white, daisy_center, sprout_dark, 0.2);
+            draw_toast_kawaii_daisy(&mut canvas, 24.0 * s, 55.0 * s, 4.4 * s, daisy_cream, daisy_center, sprout_dark, 0.4);
+            draw_toast_cute_ladybug(&mut canvas, 35.0 * s, 45.0 * s, 1.62 * s, 0.36);
+
+            // Bottom-left floral cluster
+            canvas.fill_circle(15.0 * s, 79.0 * s, 2.8 * s, sprout, 1.0);
+            canvas.fill_circle(27.0 * s, 81.5 * s, 2.6 * s, sprout, 1.0);
+            draw_toast_kawaii_daisy(&mut canvas, 20.0 * s, 79.5 * s, 4.8 * s, daisy_white, daisy_center, sprout_dark, -0.2);
+            draw_toast_kawaii_daisy(&mut canvas, 33.0 * s, 81.0 * s, 4.0 * s, daisy_cream, daisy_center, sprout_dark, 0.15);
+            draw_toast_kawaii_daisy(&mut canvas, 44.5 * s, 80.5 * s, 3.3 * s, daisy_pink, daisy_center, sprout_dark, 0.45);
+
+            // Bottom-right companion mini ladybug + flight trail + daisy
+            let trail_col = [0xFF, 0xE0, 0xE2];
+            for step in 0..4usize {
+                let t = step as f32;
+                canvas.fill_circle(
+                    (w as f32 - 58.0 * s) + t * 5.2 * s,
+                    81.5 * s - (t * 0.7).sin() * 1.4 * s,
+                    (1.3 - t * 0.14).max(0.7) * s,
+                    trail_col,
+                    0.85,
+                );
+            }
+            draw_toast_kawaii_daisy(&mut canvas, w as f32 - 34.0 * s, 80.5 * s, 3.2 * s, daisy_white, daisy_center, sprout_dark, 0.1);
+            draw_toast_cute_ladybug(&mut canvas, w as f32 - 19.0 * s, 77.5 * s, 0.84 * s, -0.52);
+
+            canvas.apply_rounded_card_border(radius, colors.border, (1.6 * s).max(1.2));
+        }
+        BubbleStyle::Blossom => {
+            let petal = if dark {
+                [0xF5, 0x9E, 0xBC]
+            } else {
+                [0xFF, 0x9C, 0xBE]
+            };
+            let leaf = if dark {
+                [0x6E, 0xBA, 0x85]
+            } else {
+                [0x4E, 0x9C, 0x67]
+            };
+            let center_gold = [0xFA, 0xC8, 0x46];
+
+            // Soft sakura halo + layered hero sakura blossom
+            canvas.fill_circle(35.0 * s, 45.0 * s, 21.0 * s, petal, 0.22);
+            draw_toast_sakura_blossom(
+                &mut canvas,
+                34.5 * s,
+                44.0 * s,
+                2.05 * s,
+                petal,
+                leaf,
+                center_gold,
+                -0.25,
+                true,
+            );
+            draw_toast_sakura_blossom(
+                &mut canvas,
+                49.0 * s,
+                57.0 * s,
+                1.05 * s,
+                petal,
+                leaf,
+                center_gold,
+                0.35,
+                false,
+            );
+
+            // Top-left & bottom corner blossoms + drifting petals
+            draw_toast_sakura_blossom(&mut canvas, 19.0 * s, 14.0 * s, 0.95 * s, petal, leaf, center_gold, 0.1, true);
+            draw_toast_sakura_blossom(&mut canvas, 21.0 * s, 79.0 * s, 1.15 * s, petal, leaf, center_gold, 0.0, true);
+            canvas.fill_circle(37.0 * s, 80.5 * s, 2.2 * s, petal, 0.80);
+            canvas.fill_circle(45.0 * s, 78.5 * s, 1.6 * s, petal, 0.70);
+
+            draw_toast_sakura_blossom(&mut canvas, w as f32 - 22.0 * s, 78.5 * s, 1.05 * s, petal, leaf, center_gold, -0.3, true);
+            canvas.fill_circle(w as f32 - 38.0 * s, 80.5 * s, 1.9 * s, petal, 0.78);
+
+            canvas.apply_rounded_card_border(radius, colors.border, (1.5 * s).max(1.1));
+        }
+        BubbleStyle::SketchNote => {
+            let pen = if dark {
+                [0x8B, 0xC6, 0xEB]
+            } else {
+                [0x2B, 0x5C, 0x7E]
+            };
+
+            // Faint ruled notebook paper lines across the card
+            for y_pt in [27.0_f32, 47.0, 67.0] {
+                canvas.draw_segment(12.0 * s, y_pt * s, w as f32 - 12.0 * s, y_pt * s, 0.8 * s, pen, 0.10);
+            }
+            // Secondary hand-drawn offset inner frame
+            canvas.stroke_rounded_rect(
+                3.2 * s,
+                3.2 * s,
+                w as f32 - 2.0 * s,
+                h as f32 - 2.0 * s,
+                (radius - 2.0 * s).max(4.0),
+                pen,
+                (0.95 * s).max(0.8),
+                0.50,
+            );
+
+            // Left framed Cinder badge with offset sketchy rings
+            let icon_sz = ((32.0 * s).round() as i32).max(20);
+            let (rgba, iw, ih) = generate_app_icon_rgba(icon_sz as u32, false);
+            canvas.blit_rgba(
+                (36.0 * s).round() as i32 - icon_sz / 2,
+                (45.0 * s).round() as i32 - icon_sz / 2,
+                iw as i32,
+                ih as i32,
+                &rgba,
+            );
+            canvas.stroke_circle(36.0 * s, 45.0 * s, 21.0 * s, pen, 1.15 * s, 0.85);
+            canvas.stroke_circle(37.4 * s, 46.2 * s, 21.0 * s, pen, 0.9 * s, 0.45);
+
+            // Hand-drawn doodle circles & `+` sparkles in bottom corners
+            canvas.draw_segment(17.0 * s, 80.5 * s, 24.0 * s, 80.5 * s, 1.1 * s, pen, 0.80);
+            canvas.draw_segment(20.5 * s, 77.0 * s, 20.5 * s, 84.0 * s, 1.1 * s, pen, 0.80);
+            canvas.stroke_circle(33.0 * s, 80.5 * s, 3.8 * s, pen, 1.1 * s, 0.85);
+            canvas.stroke_circle(37.0 * s, 81.5 * s, 2.5 * s, pen, 1.0 * s, 0.85);
+
+            canvas.draw_segment(w as f32 - 23.0 * s, 79.5 * s, w as f32 - 16.0 * s, 79.5 * s, 1.1 * s, pen, 0.80);
+            canvas.draw_segment(w as f32 - 19.5 * s, 76.0 * s, w as f32 - 19.5 * s, 83.0 * s, 1.1 * s, pen, 0.80);
+            canvas.stroke_circle(w as f32 - 33.0 * s, 80.5 * s, 3.3 * s, pen, 1.1 * s, 0.85);
+
+            canvas.apply_rounded_card_border(radius, colors.border, (1.4 * s).max(1.1));
+        }
+    }
+
+    canvas.bgra
 }
 
 #[derive(Debug, Clone)]
@@ -74,6 +972,7 @@ pub(crate) struct NotifyPayload {
     pub title: String,
     pub body: String,
     pub theme: NotifyTheme,
+    pub sound: NotifySoundConfig,
     pub chat_jid: Option<String>,
 }
 
@@ -182,12 +1081,14 @@ fn notif_signal_tx() -> &'static SyncSender<()> {
                     };
                     #[cfg(windows)]
                     {
+                        crate::audio::play_notification_sound(payload.sound.clone());
                         if !win_toast::show_toast(payload.clone()) {
                             show_fallback_os_notif(&payload.title, &payload.body);
                         }
                     }
                     #[cfg(not(windows))]
                     {
+                        crate::audio::play_notification_sound(payload.sound.clone());
                         show_fallback_os_notif(&payload.title, &payload.body);
                     }
                 }
@@ -287,7 +1188,13 @@ where
 }
 
 /// Sends a best-effort non-blocking themed desktop notification via a persistent worker.
-pub fn notify_message(sender: &str, preview: &str, theme: NotifyTheme, chat_jid: Option<String>) {
+pub fn notify_message(
+    sender: &str,
+    preview: &str,
+    theme: NotifyTheme,
+    sound: NotifySoundConfig,
+    chat_jid: Option<String>,
+) {
     let title = normalize_notif_text(sender, 80);
     let body = normalize_notif_text(preview, 240);
     if title.is_empty() || body.is_empty() {
@@ -304,6 +1211,7 @@ pub fn notify_message(sender: &str, preview: &str, theme: NotifyTheme, chat_jid:
             title,
             body,
             theme,
+            sound,
             chat_jid: clean_jid,
         });
     } else {
@@ -315,11 +1223,9 @@ pub fn notify_message(sender: &str, preview: &str, theme: NotifyTheme, chat_jid:
 #[cfg(windows)]
 mod win_toast {
     use super::{
-        NotifyPayload, pop_latest_queued, resolve_notify_colors, trigger_click_target,
-        wrap_two_lines_with,
+        NotifyPayload, pop_latest_queued, render_toast_card_bgra, resolve_notify_colors,
+        resolve_notify_corner_radius, trigger_click_target, wrap_two_lines_with,
     };
-    use crate::prefs::BubbleStyle;
-    use crate::tray::generate_app_icon_rgba;
     use std::cell::RefCell;
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
@@ -343,8 +1249,6 @@ mod win_toast {
     const LWA_ALPHA: u32 = 0x0000_0002;
     const SPI_GETWORKAREA: u32 = 0x0030;
     const LOGPIXELSX: i32 = 88;
-    const PS_SOLID: i32 = 0;
-    const NULL_BRUSH: i32 = 5;
     const TRANSPARENT: i32 = 1;
     const FW_SEMIBOLD: i32 = 600;
     const FW_NORMAL: i32 = 400;
@@ -491,7 +1395,6 @@ mod win_toast {
         fn KillTimer(hWnd: isize, uIDEvent: usize) -> i32;
         fn BeginPaint(hWnd: isize, lpPaint: *mut PaintStruct) -> isize;
         fn EndPaint(hWnd: isize, lpPaint: *const PaintStruct) -> i32;
-        fn FillRect(hDC: isize, lprc: *const Rect, hbr: isize) -> i32;
         fn DrawTextW(
             hdc: isize,
             lpchText: *const u16,
@@ -528,18 +1431,6 @@ mod win_toast {
             y1: i32,
             rop: u32,
         ) -> i32;
-        fn CreateSolidBrush(color: u32) -> isize;
-        fn CreatePen(iStyle: i32, cWidth: i32, color: u32) -> isize;
-        fn RoundRect(
-            hdc: isize,
-            left: i32,
-            top: i32,
-            right: i32,
-            bottom: i32,
-            width: i32,
-            height: i32,
-        ) -> i32;
-        fn Ellipse(hdc: isize, left: i32, top: i32, right: i32, bottom: i32) -> i32;
         fn SetBkMode(hdc: isize, mode: i32) -> i32;
         fn SetTextColor(hdc: isize, color: u32) -> u32;
         fn CreateFontW(
@@ -559,7 +1450,6 @@ mod win_toast {
             pszFaceName: *const u16,
         ) -> isize;
         fn GetDeviceCaps(hdc: isize, index: i32) -> i32;
-        fn GetStockObject(i: i32) -> isize;
         fn CreateRoundRectRgn(x1: i32, y1: i32, x2: i32, y2: i32, w: i32, h: i32) -> isize;
         fn StretchDIBits(
             hdc: isize,
@@ -582,8 +1472,9 @@ mod win_toast {
         payload: NotifyPayload,
         shown_at: Instant,
         dpi: i32,
-        icon_bgra: Vec<u8>,
-        icon_size: i32,
+        card_bgra: Vec<u8>,
+        card_w: i32,
+        card_h: i32,
         last_alpha: u8,
         pressed_inside: bool,
         clicked: bool,
@@ -621,23 +1512,6 @@ mod win_toast {
             );
         }
         (rc.right - rc.left).max(0)
-    }
-
-    fn prepare_premultiplied_bgra_icon(size: u32, bg: [u8; 3]) -> Vec<u8> {
-        let (rgba, w, h) = generate_app_icon_rgba(size, false);
-        let mut bgra = Vec::with_capacity((w * h * 4) as usize);
-        for px in rgba.chunks_exact(4) {
-            let a = px[3] as u32;
-            let inv = 255 - a;
-            let r = (px[0] as u32 * a + bg[0] as u32 * inv) / 255;
-            let g = (px[1] as u32 * a + bg[1] as u32 * inv) / 255;
-            let b = (px[2] as u32 * a + bg[2] as u32 * inv) / 255;
-            bgra.push(b as u8);
-            bgra.push(g as u8);
-            bgra.push(r as u8);
-            bgra.push(255);
-        }
-        bgra
     }
 
     fn compute_alpha(elapsed_ms: u128) -> (u8, bool) {
@@ -679,10 +1553,7 @@ mod win_toast {
 
         let colors = resolve_notify_colors(state.payload.theme);
         let dpi = state.dpi;
-        let pad_x = scaled(14, dpi);
         let pad_y = scaled(12, dpi);
-        let stripe_w = scaled(4, dpi).max(3);
-        let radius = scaled(12, dpi);
 
         unsafe {
             let mem_dc = CreateCompatibleDC(hdc);
@@ -698,54 +1569,15 @@ mod win_toast {
             }
             let old_bmp = SelectObject(mem_dc, mem_bmp);
 
-            let bg_brush = CreateSolidBrush(rgb(colors.bg));
-            FillRect(mem_dc, &rc, bg_brush);
-            DeleteObject(bg_brush);
-
-            // Left accent stripe inset nicely from top/bottom edges.
-            let stripe_rect = Rect {
-                left: scaled(6, dpi),
-                top: scaled(10, dpi),
-                right: scaled(6, dpi) + stripe_w,
-                bottom: h - scaled(10, dpi),
-            };
-            let accent_brush = CreateSolidBrush(rgb(colors.accent));
-            FillRect(mem_dc, &stripe_rect, accent_brush);
-            DeleteObject(accent_brush);
-
-            if state.payload.theme.bubble_style == BubbleStyle::Ladybug {
-                let spot_brush = CreateSolidBrush(rgb([0x1E, 0x16, 0x18]));
-                let null_pen = CreatePen(PS_SOLID, 1, rgb([0x1E, 0x16, 0x18]));
-                let prev_b = SelectObject(mem_dc, spot_brush);
-                let prev_p = SelectObject(mem_dc, null_pen);
-                let sx = stripe_rect.left;
-                let d = stripe_w.max(3);
-                Ellipse(mem_dc, sx, stripe_rect.top + d, sx + d, stripe_rect.top + d * 2);
-                Ellipse(
-                    mem_dc,
-                    sx,
-                    stripe_rect.bottom - d * 2,
-                    sx + d,
-                    stripe_rect.bottom - d,
-                );
-                SelectObject(mem_dc, prev_b);
-                SelectObject(mem_dc, prev_p);
-                DeleteObject(spot_brush);
-                DeleteObject(null_pen);
-            }
-
-            // Cinder app icon on the left.
-            let icon_x = pad_x + stripe_w;
-            let icon_y = (h - state.icon_size) / 2;
             let bmi = BitmapInfo {
                 bmi_header: BitmapInfoHeader {
                     bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
-                    bi_width: state.icon_size,
-                    bi_height: -state.icon_size,
+                    bi_width: state.card_w,
+                    bi_height: -state.card_h,
                     bi_planes: 1,
                     bi_bit_count: 32,
                     bi_compression: BI_RGB,
-                    bi_size_image: state.icon_bgra.len() as u32,
+                    bi_size_image: state.card_bgra.len() as u32,
                     bi_x_pels_per_meter: 0,
                     bi_y_pels_per_meter: 0,
                     bi_clr_used: 0,
@@ -755,15 +1587,15 @@ mod win_toast {
             };
             StretchDIBits(
                 mem_dc,
-                icon_x,
-                icon_y,
-                state.icon_size,
-                state.icon_size,
                 0,
                 0,
-                state.icon_size,
-                state.icon_size,
-                state.icon_bgra.as_ptr() as *const core::ffi::c_void,
+                w,
+                h,
+                0,
+                0,
+                state.card_w,
+                state.card_h,
+                state.card_bgra.as_ptr() as *const core::ffi::c_void,
                 &bmi,
                 DIB_RGB_COLORS,
                 SRCCOPY,
@@ -820,8 +1652,8 @@ mod win_toast {
                 face_w.as_ptr(),
             );
 
-            let text_left = icon_x + state.icon_size + scaled(12, dpi);
-            let right_pad = pad_x;
+            let text_left = scaled(70, dpi);
+            let right_pad = scaled(14, dpi);
             let meta_w = scaled(64, dpi);
             let max_body_w = (w - right_pad - text_left).max(scaled(40, dpi));
 
@@ -933,15 +1765,6 @@ mod win_toast {
             DeleteObject(font_body);
             DeleteObject(font_meta);
 
-            // Crisp 1px theme-matched outer card border matching the rounded window region.
-            let pen = CreatePen(PS_SOLID, 1, rgb(colors.border));
-            let old_pen = SelectObject(mem_dc, pen);
-            let old_brush = SelectObject(mem_dc, GetStockObject(NULL_BRUSH));
-            RoundRect(mem_dc, 0, 0, w, h, radius * 2, radius * 2);
-            SelectObject(mem_dc, old_brush);
-            SelectObject(mem_dc, old_pen);
-            DeleteObject(pen);
-
             BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
             SelectObject(mem_dc, old_bmp);
             DeleteObject(mem_bmp);
@@ -989,6 +1812,7 @@ mod win_toast {
                 let mut should_close = false;
                 let mut new_alpha: Option<u8> = None;
                 let mut updated = false;
+                let mut new_rgn_dims: Option<(i32, i32, i32)> = None;
                 TOAST_STATE.with(|cell| {
                     let mut borrow = cell.borrow_mut();
                     let Some(state) = borrow.as_mut() else {
@@ -996,11 +1820,21 @@ mod win_toast {
                         return;
                     };
                     if let Some(next_payload) = pop_latest_queued() {
-                        let bg = resolve_notify_colors(next_payload.theme).bg;
-                        state.icon_bgra = prepare_premultiplied_bgra_icon(
-                            state.icon_size as u32,
-                            bg,
+                        let style_changed =
+                            state.payload.theme.bubble_style != next_payload.theme.bubble_style;
+                        state.card_bgra = render_toast_card_bgra(
+                            state.card_w,
+                            state.card_h,
+                            state.dpi,
+                            next_payload.theme,
                         );
+                        if style_changed {
+                            let rad = scaled(
+                                resolve_notify_corner_radius(next_payload.theme.bubble_style),
+                                state.dpi,
+                            );
+                            new_rgn_dims = Some((state.card_w, state.card_h, rad));
+                        }
                         state.payload = next_payload;
                         state.shown_at = Instant::now();
                         state.pressed_inside = false;
@@ -1015,6 +1849,14 @@ mod win_toast {
                         new_alpha = Some(a);
                     }
                 });
+                if let Some((rw, rh, rad)) = new_rgn_dims {
+                    unsafe {
+                        let rgn = CreateRoundRectRgn(0, 0, rw + 1, rh + 1, rad * 2, rad * 2);
+                        if rgn != 0 && SetWindowRgn(hwnd, rgn, 1) == 0 {
+                            DeleteObject(rgn);
+                        }
+                    }
+                }
                 if let Some(a) = new_alpha {
                     unsafe {
                         SetLayeredWindowAttributes(hwnd, 0, a, LWA_ALPHA);
@@ -1180,17 +2022,17 @@ mod win_toast {
             let x = (work.right - w - margin).max(work.left + 8);
             let y = (work.bottom - h - margin).max(work.top + 8);
 
-            let icon_size = scaled(40, dpi).max(24);
-            let bg = resolve_notify_colors(payload.theme).bg;
-            let icon_bgra = prepare_premultiplied_bgra_icon(icon_size as u32, bg);
+            let card_bgra = render_toast_card_bgra(w, h, dpi, payload.theme);
+            let radius = scaled(resolve_notify_corner_radius(payload.theme.bubble_style), dpi);
 
             TOAST_STATE.with(|cell| {
                 *cell.borrow_mut() = Some(ToastState {
                     payload,
                     shown_at: Instant::now(),
                     dpi,
-                    icon_bgra,
-                    icon_size,
+                    card_bgra,
+                    card_w: w,
+                    card_h: h,
                     last_alpha: 16,
                     pressed_inside: false,
                     clicked: false,
@@ -1219,7 +2061,6 @@ mod win_toast {
                 return false;
             }
 
-            let radius = scaled(12, dpi);
             let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, radius * 2, radius * 2);
             if rgn != 0 && SetWindowRgn(hwnd, rgn, 1) == 0 {
                 DeleteObject(rgn);
@@ -1259,49 +2100,39 @@ mod win_toast {
 mod tests {
     use super::*;
 
-    fn rel_lum(c: [u8; 3]) -> f32 {
-        fn ch(v: u8) -> f32 {
-            let s = v as f32 / 255.0;
-            if s <= 0.03928 {
-                s / 12.92
-            } else {
-                ((s + 0.055) / 1.055).powf(2.4)
-            }
-        }
-        0.2126 * ch(c[0]) + 0.7152 * ch(c[1]) + 0.0722 * ch(c[2])
-    }
-
-    fn contrast(a: [u8; 3], b: [u8; 3]) -> f32 {
-        let la = rel_lum(a);
-        let lb = rel_lum(b);
-        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
-    }
-
     #[test]
     fn resolve_notify_colors_meets_wcag_aa_across_all_themes_and_bubbles() {
         for style in [ThemeStyle::SkullIcon, ThemeStyle::IMessage] {
             for dark in [false, true] {
-                for bubble in [
-                    BubbleStyle::Default,
-                    BubbleStyle::CharcoalCat,
-                    BubbleStyle::BoneSkull,
-                    BubbleStyle::Ladybug,
-                    BubbleStyle::SketchNote,
-                    BubbleStyle::Blossom,
-                ] {
+                let default_c = resolve_notify_colors(NotifyTheme {
+                    dark_mode: dark,
+                    theme_style: style,
+                    bubble_style: BubbleStyle::Default,
+                });
+                for bubble in BubbleStyle::ALL {
                     let colors = resolve_notify_colors(NotifyTheme {
                         dark_mode: dark,
                         theme_style: style,
                         bubble_style: bubble,
                     });
                     assert!(
-                        contrast(colors.title, colors.bg) >= 4.5,
+                        contrast_rgb(colors.title, colors.bg) >= 4.5,
                         "Title contrast failed for ({style:?}, {dark}, {bubble:?})"
                     );
                     assert!(
-                        contrast(colors.body, colors.bg) >= 4.5,
+                        contrast_rgb(colors.body, colors.bg) >= 4.5,
                         "Body contrast failed for ({style:?}, {dark}, {bubble:?})"
                     );
+                    assert!(
+                        contrast_rgb(colors.muted, colors.bg) >= 4.5,
+                        "Muted contrast failed for ({style:?}, {dark}, {bubble:?})"
+                    );
+                    if bubble != BubbleStyle::Default {
+                        assert_ne!(
+                            colors.bg, default_c.bg,
+                            "{bubble:?} ({style:?}, {dark}) must use its themed bubble background"
+                        );
+                    }
                 }
             }
         }
@@ -1323,6 +2154,63 @@ mod tests {
         });
         assert_ne!(skull_light.bg, skull_dark.bg);
         assert_ne!(skull_light.accent, imsg_light.accent);
+    }
+
+    #[test]
+    fn render_toast_card_bgra_draws_distinct_bubble_designs_across_all_styles_and_dpis() {
+        for (dpi, w, h) in [(96_i32, 364_i32, 92_i32), (144, 546, 138)] {
+            let s = dpi as f32 / 96.0;
+            for dark in [false, true] {
+                let mut rendered: Vec<(BubbleStyle, Vec<u8>)> = Vec::new();
+                for style in BubbleStyle::ALL {
+                    let theme = NotifyTheme {
+                        dark_mode: dark,
+                        theme_style: ThemeStyle::SkullIcon,
+                        bubble_style: style,
+                    };
+                    let buf = render_toast_card_bgra(w, h, dpi, theme);
+                    assert_eq!(buf.len(), (w * h * 4) as usize);
+
+                    // Every pixel is opaque premultiplied/composited BGRA.
+                    let center_idx = (((h / 2) * w + (w / 2)) * 4) as usize;
+                    assert_eq!(buf[center_idx + 3], 255);
+
+                    // Left artwork zone (x = 12*s .. 58*s) must contain visible non-background ornament/sprite strokes.
+                    let bg = resolve_notify_colors(theme).bg;
+                    let x0 = (12.0 * s).round() as i32;
+                    let x1 = (58.0 * s).round() as i32;
+                    let y0 = (10.0 * s).round() as i32;
+                    let y1 = (h as f32 - 8.0 * s).round() as i32;
+                    let mut art_pixels = 0usize;
+                    for y in y0..y1 {
+                        for x in x0..x1 {
+                            let idx = ((y * w + x) * 4) as usize;
+                            let diff = (buf[idx + 2] as i32 - bg[0] as i32).abs()
+                                + (buf[idx + 1] as i32 - bg[1] as i32).abs()
+                                + (buf[idx] as i32 - bg[2] as i32).abs();
+                            if diff > 24 {
+                                art_pixels += 1;
+                            }
+                        }
+                    }
+                    assert!(
+                        art_pixels > (120.0 * s * s) as usize,
+                        "Toast left zone for {style:?} (dpi={dpi}, dark={dark}) lacked visible design pixels ({art_pixels})"
+                    );
+                    rendered.push((style, buf));
+                }
+
+                for i in 0..rendered.len() {
+                    for j in (i + 1)..rendered.len() {
+                        assert_ne!(
+                            rendered[i].1, rendered[j].1,
+                            "{:?} and {:?} must render visually distinct cards (dpi={dpi}, dark={dark})",
+                            rendered[i].0, rendered[j].0
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

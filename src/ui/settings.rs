@@ -1,7 +1,7 @@
 use crate::applock::{AppLockConfig, hash_password};
 use crate::cache::UiCache;
-use crate::model::{ConnectionState, UiCommand, format_phone_display};
-use crate::prefs::{AppPrefs, BubbleStyle, MascotStyle, ThemeStyle, WallpaperFit};
+use crate::model::{ConnectionState, NotifySoundConfig, UiCommand, format_phone_display};
+use crate::prefs::{AppPrefs, BubbleStyle, MascotStyle, NotificationSound, ThemeStyle, WallpaperFit};
 use crate::ui::avatars::AvatarCache;
 use crate::ui::bubble_style::{paint_bubble_style_preview_pair, paint_bubble_style_thumbnail};
 use crate::ui::wallpaper::WallpaperCache;
@@ -2256,20 +2256,51 @@ fn render_notifications_section(
                 } else {
                     "Active (Mute)"
                 };
-                if pill_button(
-                    ui,
-                    notif_lbl,
-                    pal.bg_surface,
-                    pal.text_primary,
-                    Stroke::new(1.0, pal.border_interactive),
-                    8,
-                    Vec2::new(112.0_f32.min(val_w), 28.0),
-                    true,
-                )
-                .clicked()
-                {
-                    *action = SettingsAction::ToggleMute;
-                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                    if pill_button(
+                        ui,
+                        notif_lbl,
+                        pal.bg_surface,
+                        pal.text_primary,
+                        Stroke::new(1.0, pal.border_interactive),
+                        8,
+                        Vec2::new(112.0_f32.min(val_w), 28.0),
+                        true,
+                    )
+                    .clicked()
+                    {
+                        *action = SettingsAction::ToggleMute;
+                    }
+                    if pill_button(
+                        ui,
+                        "Test notification",
+                        pal.bg_surface,
+                        pal.text_primary,
+                        Stroke::new(1.0, pal.border_interactive),
+                        8,
+                        Vec2::new(124.0_f32.min(val_w), 28.0),
+                        true,
+                    )
+                    .clicked()
+                    {
+                        crate::notify::notify_message(
+                            "Cinder Preview",
+                            &format!("{} bubble notification preview", prefs.bubble_style.label()),
+                            crate::model::NotifyTheme {
+                                dark_mode: cache.dark_mode,
+                                theme_style: prefs.theme_style,
+                                bubble_style: prefs.bubble_style,
+                            },
+                            NotifySoundConfig {
+                                sound: prefs.notif_sound,
+                                custom_path: prefs.notif_custom_sound_path.clone(),
+                                volume: prefs.notif_sound_volume,
+                            },
+                            None,
+                        );
+                    }
+                });
             });
 
             render_kv_row(ui, pal, inner_w, "Rules", true, |ui, _val_w| {
@@ -2363,6 +2394,177 @@ fn render_notifications_section(
                         ui.label(RichText::new(q_err).size(11.5).color(pal.danger));
                     }
                 }
+            });
+        },
+    );
+
+    ui.add_space(12.0);
+    render_section_card(
+        ui,
+        pal,
+        card_bg,
+        content_w,
+        "Notification Sound",
+        Some("iPhone-style alert chimes with live preview or your own audio file."),
+        |ui, inner_w| {
+            let sound_cfg_for = |p: &AppPrefs| NotifySoundConfig {
+                sound: p.notif_sound,
+                custom_path: p.notif_custom_sound_path.clone(),
+                volume: p.notif_sound_volume,
+            };
+            render_kv_row(ui, pal, inner_w, "Alert tone", true, |ui, _val_w| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                    for tone in NotificationSound::ALL {
+                        let active = prefs.notif_sound == tone;
+                        let fill = if active { pal.accent } else { pal.bg_surface };
+                        let fg = if active { Color32::WHITE } else { pal.text_primary };
+                        let r = pill_button(
+                            ui,
+                            tone.label(),
+                            fill,
+                            fg,
+                            Stroke::new(
+                                1.0,
+                                if active { pal.accent } else { pal.border_interactive },
+                            ),
+                            8,
+                            Vec2::new(84.0, 28.0),
+                            true,
+                        )
+                        .on_hover_text(tone.description());
+                        if r.clicked() {
+                            prefs.notif_sound = tone;
+                            changed = true;
+                            if tone != NotificationSound::Silent {
+                                crate::audio::play_notification_sound_preview(sound_cfg_for(&prefs));
+                            }
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(prefs.notif_sound.description())
+                        .size(11.5)
+                        .color(pal.text_muted),
+                );
+            });
+
+            render_kv_row(ui, pal, inner_w, "Volume", true, |ui, _val_w| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                    let mut pct = (prefs.notif_sound_volume * 100.0).round() as u32;
+                    let slider = egui::Slider::new(&mut pct, 0..=100)
+                        .suffix("%")
+                        .show_value(true);
+                    if ui.add_sized(Vec2::new(150.0, 24.0), slider).changed() {
+                        prefs.notif_sound_volume = (pct as f32 / 100.0).clamp(0.0, 1.0);
+                        changed = true;
+                    }
+                    if pill_button(
+                        ui,
+                        "Preview",
+                        pal.bg_surface,
+                        pal.text_primary,
+                        Stroke::new(1.0, pal.border_interactive),
+                        8,
+                        Vec2::new(76.0, 28.0),
+                        prefs.notif_sound != NotificationSound::Silent && prefs.notif_sound_volume > 0.005,
+                    )
+                    .clicked()
+                    {
+                        crate::audio::play_notification_sound_preview(sound_cfg_for(&prefs));
+                    }
+                });
+            });
+
+            render_kv_row(ui, pal, inner_w, "Custom audio", true, |ui, _val_w| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                    if pill_button(
+                        ui,
+                        "Choose File...",
+                        pal.bg_surface,
+                        pal.text_primary,
+                        Stroke::new(1.0, pal.border_interactive),
+                        8,
+                        Vec2::new(108.0, 28.0),
+                        true,
+                    )
+                    .clicked()
+                    && let Some(path) = rfd::FileDialog::new()
+                        .add_filter(
+                            "Audio Files",
+                            &["wav", "mp3", "m4a", "ogg", "opus", "wma"],
+                        )
+                        .pick_file()
+                    {
+                        prefs.notif_custom_sound_path = Some(path);
+                        prefs.notif_sound = NotificationSound::Custom;
+                        changed = true;
+                        crate::audio::play_notification_sound_preview(sound_cfg_for(&prefs));
+                    }
+
+                    if let Some(ref custom_path) = prefs.notif_custom_sound_path.clone() {
+                        let fname = custom_path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("custom-audio");
+                        let exists = custom_path.is_file();
+                        let label_col = if exists { pal.text_primary } else { pal.danger };
+                        ui.label(
+                            RichText::new(if exists {
+                                fname.to_string()
+                            } else {
+                                format!("{fname} (missing)")
+                            })
+                            .size(12.0)
+                            .color(label_col),
+                        );
+                        if pill_button(
+                            ui,
+                            "Test",
+                            pal.bg_surface,
+                            pal.text_primary,
+                            Stroke::new(1.0, pal.border_interactive),
+                            8,
+                            Vec2::new(58.0, 28.0),
+                            exists,
+                        )
+                        .clicked()
+                        {
+                            crate::audio::play_notification_sound_preview(NotifySoundConfig {
+                                sound: NotificationSound::Custom,
+                                custom_path: Some(custom_path.clone()),
+                                volume: prefs.notif_sound_volume,
+                            });
+                        }
+                        if pill_button(
+                            ui,
+                            "Clear",
+                            pal.bg_surface,
+                            pal.danger,
+                            Stroke::new(1.0, pal.border_interactive),
+                            8,
+                            Vec2::new(60.0, 28.0),
+                            true,
+                        )
+                        .clicked()
+                        {
+                            prefs.notif_custom_sound_path = None;
+                            if prefs.notif_sound == NotificationSound::Custom {
+                                prefs.notif_sound = NotificationSound::Circles;
+                            }
+                            changed = true;
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new("No custom sound file selected (WAV, MP3, M4A, OGG/Opus)")
+                                .size(11.5)
+                                .color(pal.text_muted),
+                        );
+                    }
+                });
             });
         },
     );
@@ -3911,5 +4113,116 @@ mod tests {
             wide_ratio > half_ratio && half_ratio >= narrow_ratio,
             "preview aspect ratios should adapt from wide ({wide_ratio:.2}) to half ({half_ratio:.2}) to narrow ({narrow_ratio:.2})"
         );
+    }
+
+    #[test]
+    fn settings_notification_sound_picker_updates_prefs() {
+        let ctx = egui::Context::default();
+        let pal = WaPalette::light();
+        let cache = UiCache::default();
+        let mut avatars = AvatarCache::new(std::env::temp_dir());
+        let mut wallpapers = WallpaperCache::default();
+        let mut state = SettingsViewState {
+            active_section: SettingsSection::Notifications,
+            ..Default::default()
+        };
+        let lock_cfg = AppLockConfig::default();
+        let conn = ConnectionState::Connected {
+            own_jid: "123@s.whatsapp.net".to_string(),
+            push_name: "Al".to_string(),
+        };
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let mut render_notif = |events: Vec<egui::Event>| -> (egui::FullOutput, SettingsAction) {
+            let mut act = SettingsAction::None;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(820.0, 900.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let c = ui.ctx().clone();
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let res = render_settings_view_with_layout(
+                            ui,
+                            &c,
+                            &pal,
+                            &cache,
+                            &lock_cfg,
+                            &mut avatars,
+                            &mut wallpapers,
+                            &conn,
+                            None,
+                            &mut state,
+                            &cmd_tx,
+                            false,
+                        );
+                        if !matches!(res, SettingsAction::None) {
+                            act = res;
+                        }
+                    });
+                },
+            );
+            out.textures_delta.clear();
+            (out, act)
+        };
+
+        let mut out_all = egui::FullOutput::default();
+        for _ in 0..3 {
+            let (out, _) = render_notif(Vec::new());
+            out_all = out;
+        }
+        fn collect_texts(shape: &egui::epaint::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::epaint::Shape::Vec(v) => {
+                    for s in v {
+                        collect_texts(s, out);
+                    }
+                }
+                egui::epaint::Shape::Text(t) => {
+                    out.push((t.galley.text().to_string(), t.visual_bounding_rect()));
+                }
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for clipped in &out_all.shapes {
+            collect_texts(&clipped.shape, &mut texts);
+        }
+        let rebound_pos = texts
+            .iter()
+            .find(|(t, _)| t == "Rebound")
+            .expect("Expected Rebound notification sound pill")
+            .1
+            .center();
+
+        let _ = render_notif(vec![
+            egui::Event::PointerMoved(rebound_pos),
+            egui::Event::PointerButton {
+                pos: rebound_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let (_, act) = render_notif(vec![
+            egui::Event::PointerMoved(rebound_pos),
+            egui::Event::PointerButton {
+                pos: rebound_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        match act {
+            SettingsAction::UpdatePrefs(p) => {
+                assert_eq!(p.notif_sound, NotificationSound::Rebound);
+            }
+            _ => panic!("Clicking Rebound sound pill must update AppPrefs.notif_sound"),
+        }
     }
 }

@@ -5,9 +5,10 @@ use crate::model::{
     AvatarFetchOutcome, BackendEvent, CallLogEntry, ChatMessage, ChatProfileUpdate, ChatSummary,
     CommunitySubgroupKind, CommunitySubgroupSummary, CommunitySummary, ConnectionState, GroupMember,
     MediaAttachment, MediaKind, MessageReceipt, MessageStatus, NotifyPolicy, NotifyTheme,
-    PollData, ReplyContext, SavedSticker, StatusContentKind, StatusUpdateItem, SyncMessageKey,
-    SyncedContact, TypingActivity, UiCommand, atomic_write_bytes, decode_oriented_resized_image,
-    is_direct_path_expired, is_renderable_message, jid_display_fallback, media_preview_path,
+    PollData, ReplyContext, SavedSticker, SharedContact, StatusContentKind, StatusUpdateItem,
+    SyncMessageKey, SyncedContact, TypingActivity, UiCommand, atomic_write_bytes,
+    build_whatsapp_vcard, decode_oriented_resized_image, is_direct_path_expired,
+    is_renderable_message, jid_display_fallback, media_preview_path, parse_vcard_contact,
     safe_jid_filename, write_jpeg_preview_atomic,
 };
 use crate::notify::notify_message;
@@ -1635,10 +1636,10 @@ async fn handle_wa_event(
                         } else {
                             "Incoming voice call".to_string()
                         };
-                        Some((who, body, guard.theme))
+                        Some((who, body, guard.theme, guard.sound_config()))
                     });
-                    if let Some((who, body, theme)) = call_notif {
-                        notify_message(&who, &body, theme, Some(peer_jid.clone()));
+                    if let Some((who, body, theme, sound)) = call_notif {
+                        notify_message(&who, &body, theme, sound, Some(peer_jid.clone()));
                     }
                     emit(
                         &evt_tx,
@@ -2160,8 +2161,9 @@ async fn process_inbound_message(
 
     let (text, mut media, quoted_preview, quoted_msg_id, forwarding_score) =
         extract_proto_content(&inbound.message);
+    let contacts = extract_contacts_data(&inbound.message);
     let poll = extract_poll_data(&inbound.message, &sender_jid);
-    if !is_renderable_message(&text, &media, false) && poll.is_none() {
+    if !is_renderable_message(&text, &media, false) && poll.is_none() && contacts.is_empty() {
         return;
     }
     if let Some(p) = &poll
@@ -2229,16 +2231,18 @@ async fn process_inbound_message(
         starred: false,
         forwarding_score,
         poll,
+        contacts,
     };
 
-    if let Some((title, body, theme)) = notify_policy.lock().ok().and_then(|guard| {
+    if let Some((title, body, theme, sound)) = notify_policy.lock().ok().and_then(|guard| {
         if !guard.notify_when_focused && crate::tray::is_main_window_foreground() {
             None
         } else {
             format_message_notification(&guard, &msg)
+                .map(|(t, b, th)| (t, b, th, guard.sound_config()))
         }
     }) {
-        notify_message(&title, &body, theme, Some(msg.chat_jid.clone()));
+        notify_message(&title, &body, theme, sound, Some(msg.chat_jid.clone()));
     }
 
     emit(evt_tx, egui_ctx, BackendEvent::MessageReceived(msg));
@@ -2358,16 +2362,18 @@ async fn process_unavailable_view_once_message(
         starred: false,
         forwarding_score: 0,
         poll: None,
+        contacts: Vec::new(),
     };
 
-    if let Some((title, body, theme)) = notify_policy.lock().ok().and_then(|guard| {
+    if let Some((title, body, theme, sound)) = notify_policy.lock().ok().and_then(|guard| {
         if !guard.notify_when_focused && crate::tray::is_main_window_foreground() {
             None
         } else {
             format_message_notification(&guard, &msg)
+                .map(|(t, b, th)| (t, b, th, guard.sound_config()))
         }
     }) {
-        notify_message(&title, &body, theme, Some(msg.chat_jid.clone()));
+        notify_message(&title, &body, theme, sound, Some(msg.chat_jid.clone()));
     }
 
     emit(evt_tx, egui_ctx, BackendEvent::MessageReceived(msg));
@@ -2402,18 +2408,18 @@ async fn execute_ui_command(
             };
             let wa_msg =
                 build_text_or_reply_message(text, reply_to, mentioned_jids, forwarding_score);
-            match client.send_message(jid, wa_msg).await {
-                Ok(res) => emit(
+            match send_message_with_retry(&client, jid, wa_msg).await {
+                Ok(real_id) => emit(
                     &evt_tx,
                     &egui_ctx,
                     BackendEvent::MessageSendResult {
                         chat_jid,
                         temp_id,
-                        real_id: Some(res.message_id.to_string()),
+                        real_id: Some(real_id),
                         error: None,
                     },
                 ),
-                Err(e) => emit_send_err(&evt_tx, &egui_ctx, chat_jid, temp_id, e.to_string()),
+                Err(e) => emit_send_err(&evt_tx, &egui_ctx, chat_jid, temp_id, e),
             }
         }
         UiCommand::SendFile {
@@ -3328,42 +3334,63 @@ async fn execute_ui_command(
                 ),
             }
         }
-        UiCommand::SendContact {
+        UiCommand::SendContacts {
             chat_jid,
             temp_id,
-            display_name,
-            phone,
+            contacts,
         } => {
             let Ok(jid) = chat_jid.parse::<Jid>() else {
                 emit_send_err(&evt_tx, &egui_ctx, chat_jid, temp_id, "Invalid chat JID".into());
                 return;
             };
-            let digits: String = phone.chars().filter(|c| c.is_ascii_digit()).collect();
-            let waid_attr = if digits.is_empty() {
-                String::new()
-            } else {
-                format!(";waid={digits}")
-            };
-            let vcard = format!(
-                "BEGIN:VCARD\nVERSION:3.0\nFN:{display_name}\nTEL;type=CELL;type=VOICE{waid_attr}:{phone}\nEND:VCARD"
-            );
-            let mut contact = wa::message::ContactMessage::default();
-            contact.display_name = Some(display_name);
-            contact.vcard = Some(vcard);
+            let own_pn = client.pn().map(|j| j.to_non_ad_string());
+            let mut built_contacts = Vec::with_capacity(contacts.len());
+            for (display_name, phone) in contacts {
+                let (vcard, parsed) =
+                    build_whatsapp_vcard(&display_name, &phone, own_pn.as_deref());
+                let mut c = wa::message::ContactMessage::default();
+                c.display_name = Some(parsed.display_name);
+                c.vcard = Some(vcard);
+                built_contacts.push(c);
+            }
+            if built_contacts.is_empty() {
+                emit_send_err(
+                    &evt_tx,
+                    &egui_ctx,
+                    chat_jid,
+                    temp_id,
+                    "No contacts to send".into(),
+                );
+                return;
+            }
             let mut msg = wa::Message::default();
-            msg.contact_message = MessageField::some(contact);
-            match client.send_message(jid, msg).await {
-                Ok(res) => emit(
+            if built_contacts.len() == 1 {
+                if let Some(c) = built_contacts.into_iter().next() {
+                    msg.contact_message = MessageField::some(c);
+                }
+            } else {
+                let first_name = built_contacts[0]
+                    .display_name
+                    .as_deref()
+                    .unwrap_or("Contacts");
+                let rest = built_contacts.len() - 1;
+                let mut ca = wa::message::ContactsArrayMessage::default();
+                ca.display_name = Some(format!("{first_name} and {rest} others"));
+                ca.contacts = built_contacts;
+                msg.contacts_array_message = MessageField::some(ca);
+            }
+            match send_message_with_retry(&client, jid, msg).await {
+                Ok(real_id) => emit(
                     &evt_tx,
                     &egui_ctx,
                     BackendEvent::MessageSendResult {
                         chat_jid,
                         temp_id,
-                        real_id: Some(res.message_id.to_string()),
+                        real_id: Some(real_id),
                         error: None,
                     },
                 ),
-                Err(e) => emit_send_err(&evt_tx, &egui_ctx, chat_jid, temp_id, e.to_string()),
+                Err(e) => emit_send_err(&evt_tx, &egui_ctx, chat_jid, temp_id, e),
             }
         }
         UiCommand::SendVoiceNote {
@@ -3416,18 +3443,18 @@ async fn execute_ui_command(
                     if view_once {
                         msg = wrap_outgoing_view_once(msg, true);
                     }
-                    match client.send_message(jid, msg).await {
-                        Ok(res) => emit(
+                    match send_message_with_retry(&client, jid, msg).await {
+                        Ok(real_id) => emit(
                             &evt_tx,
                             &egui_ctx,
                             BackendEvent::MessageSendResult {
                                 chat_jid,
                                 temp_id,
-                                real_id: Some(res.message_id.to_string()),
+                                real_id: Some(real_id),
                                 error: None,
                             },
                         ),
-                        Err(e) => emit_send_err(&evt_tx, &egui_ctx, chat_jid, temp_id, e.to_string()),
+                        Err(e) => emit_send_err(&evt_tx, &egui_ctx, chat_jid, temp_id, e),
                     }
                 }
                 Err(e) => emit_send_err(
@@ -5475,11 +5502,9 @@ async fn send_sticker_inner(
 
     let mut msg = wa::Message::default();
     msg.sticker_message = MessageField::some(stk);
-    let out = client
-        .send_message(jid, msg)
+    send_message_with_retry(client, jid, msg)
         .await
-        .map_err(|e| format!("Send sticker failed: {e}"))?;
-    Ok(out.message_id.to_string())
+        .map_err(|e| format!("Send sticker failed: {e}"))
 }
 
 fn build_favorite_sticker_sync_value(
@@ -5688,8 +5713,8 @@ async fn send_file_inner(
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    let is_image = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif");
-    let is_static_image = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp");
+    let is_image = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp");
+    let is_static_image = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp");
     let is_video = matches!(ext.as_str(), "mp4" | "mov" | "webm" | "mkv" | "m4v");
     let is_audio = matches!(ext.as_str(), "mp3" | "ogg" | "opus" | "m4a" | "wav" | "aac");
     let effective_vo = view_once && forwarding_score == 0 && (is_static_image || is_video);
@@ -5698,6 +5723,7 @@ async fn send_file_inner(
         "jpg" | "jpeg" => "image/jpeg",
         "webp" => "image/webp",
         "gif" => "image/gif",
+        "bmp" => "image/bmp",
         "mp4" | "m4v" => "video/mp4",
         "mov" => "video/quicktime",
         "webm" => "video/webm",
@@ -5714,6 +5740,18 @@ async fn send_file_inner(
     }
     .to_string();
 
+    let (upload_bytes, effective_mime, img_width, img_height, img_thumb) = if is_image {
+        let ext_owned = ext.clone();
+        let fallback_mime = mime.clone();
+        tokio::task::spawn_blocking(move || {
+            prepare_outgoing_image(bytes, &ext_owned, &fallback_mime)
+        })
+        .await
+        .map_err(|e| format!("Image prepare task failed: {e}"))?
+    } else {
+        Ok((bytes, mime, None, None, Vec::new()))
+    }?;
+
     let media_type = if is_image {
         MediaType::Image
     } else if is_video {
@@ -5724,7 +5762,7 @@ async fn send_file_inner(
         MediaType::Document
     };
     let uploaded = client
-        .upload(bytes, media_type, UploadOptions::default())
+        .upload(upload_bytes, media_type, UploadOptions::default())
         .await
         .map_err(|e| format!("Upload failed: {e}"))?;
 
@@ -5738,7 +5776,16 @@ async fn send_file_inner(
         img.file_sha256 = Some(uploaded.file_sha256.to_vec());
         img.file_length = Some(uploaded.file_length);
         img.media_key_timestamp = Some(uploaded.media_key_timestamp);
-        img.mimetype = Some(mime);
+        img.mimetype = Some(effective_mime);
+        if let Some(w) = img_width {
+            img.width = Some(w);
+        }
+        if let Some(h) = img_height {
+            img.height = Some(h);
+        }
+        if !img_thumb.is_empty() && !effective_vo {
+            img.jpeg_thumbnail = Some(img_thumb);
+        }
         if !caption.trim().is_empty() {
             img.caption = Some(caption.trim().to_string());
         }
@@ -5756,7 +5803,7 @@ async fn send_file_inner(
         vid.file_sha256 = Some(uploaded.file_sha256.to_vec());
         vid.file_length = Some(uploaded.file_length);
         vid.media_key_timestamp = Some(uploaded.media_key_timestamp);
-        vid.mimetype = Some(mime);
+        vid.mimetype = Some(effective_mime);
         if !caption.trim().is_empty() {
             vid.caption = Some(caption.trim().to_string());
         }
@@ -5774,7 +5821,7 @@ async fn send_file_inner(
         aud.file_sha256 = Some(uploaded.file_sha256.to_vec());
         aud.file_length = Some(uploaded.file_length);
         aud.media_key_timestamp = Some(uploaded.media_key_timestamp);
-        aud.mimetype = Some(mime);
+        aud.mimetype = Some(effective_mime);
         aud.context_info = forwarded_context_info(forwarding_score);
         msg.audio_message = MessageField::some(aud);
     } else {
@@ -5786,7 +5833,7 @@ async fn send_file_inner(
         doc.file_sha256 = Some(uploaded.file_sha256.to_vec());
         doc.file_length = Some(uploaded.file_length);
         doc.media_key_timestamp = Some(uploaded.media_key_timestamp);
-        doc.mimetype = Some(mime);
+        doc.mimetype = Some(effective_mime);
         doc.file_name = Some(filename);
         if !caption.trim().is_empty() {
             doc.caption = Some(caption.trim().to_string());
@@ -5799,11 +5846,109 @@ async fn send_file_inner(
         msg = wrap_outgoing_view_once(msg, false);
     }
 
-    let sent = client
-        .send_message(jid, msg)
+    send_message_with_retry(client, jid, msg)
         .await
-        .map_err(|e| format!("Send failed: {e}"))?;
-    Ok(sent.message_id.to_string())
+        .map_err(|e| format!("Send failed: {e}"))
+}
+
+fn is_retryable_send_error_str(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("bad-request")
+        || lower.contains("code=400")
+        || lower.contains("code=401")
+        || lower.contains("code=404")
+        || lower.contains("code=409")
+        || lower.contains("code=421")
+        || lower.contains("code=500")
+        || lower.contains("code=503")
+        || lower.contains("no recipient")
+        || lower.contains("primary device")
+}
+
+fn is_retryable_send_error(err: &whatsapp_rust::send::SendError) -> bool {
+    matches!(
+        err,
+        whatsapp_rust::send::SendError::NoRecipientDevice(_)
+            | whatsapp_rust::send::SendError::PrimaryDeviceRejected(_)
+            | whatsapp_rust::send::SendError::Iq(_)
+    ) || is_retryable_send_error_str(&err.to_string())
+}
+
+async fn send_message_with_retry(
+    client: &Client,
+    jid: Jid,
+    msg: wa::Message,
+) -> Result<String, String> {
+    match client.send_message(jid.clone(), msg.clone()).await {
+        Ok(res) => Ok(res.message_id.to_string()),
+        Err(err) if is_retryable_send_error(&err) => {
+            warn!(
+                to = %jid,
+                error = %err,
+                "Send failed with stale-state/server error; refreshing devices and retrying"
+            );
+            let mut opts = whatsapp_rust::send::SendOptions::default()
+                .with_device_freshness(whatsapp_rust::Freshness::Refresh);
+            if jid.is_group() {
+                opts = opts.with_group_metadata_freshness(whatsapp_rust::Freshness::Refresh);
+            }
+            let req = whatsapp_rust::send::SendRequest::new(&jid, msg).with_options(opts);
+            client
+                .send(req)
+                .await
+                .map(|res| res.message_id.to_string())
+                .map_err(|e2| e2.to_string())
+        }
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+fn prepare_outgoing_image(
+    bytes: Vec<u8>,
+    ext: &str,
+    fallback_mime: &str,
+) -> Result<(Vec<u8>, String, Option<u32>, Option<u32>, Vec<u8>), String> {
+    if ext == "gif" {
+        let dims = image::load_from_memory(&bytes).ok().map(|img| img.dimensions());
+        let thumb = encode_small_jpeg_thumb(&bytes);
+        return Ok((
+            bytes,
+            "image/gif".to_string(),
+            dims.map(|d| d.0),
+            dims.map(|d| d.1),
+            thumb,
+        ));
+    }
+    if let Some(decoded) = decode_oriented_resized_image(&bytes, 2048) {
+        let rgba = decoded.to_rgba8();
+        let (w, h) = (rgba.width(), rgba.height());
+        let mut rgb = Vec::with_capacity((w as usize).saturating_mul(h as usize).saturating_mul(3));
+        for px in rgba.as_raw().chunks_exact(4) {
+            let a = u16::from(px[3]);
+            if a == 255 {
+                rgb.push(px[0]);
+                rgb.push(px[1]);
+                rgb.push(px[2]);
+            } else {
+                let inv = 255 - a;
+                rgb.push(((u16::from(px[0]) * a + 255 * inv + 127) / 255) as u8);
+                rgb.push(((u16::from(px[1]) * a + 255 * inv + 127) / 255) as u8);
+                rgb.push(((u16::from(px[2]) * a + 255 * inv + 127) / 255) as u8);
+            }
+        }
+        let mut jpeg = Vec::new();
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 88);
+        if enc
+            .encode(&rgb, w, h, image::ExtendedColorType::Rgb8)
+            .is_ok()
+            && !jpeg.is_empty()
+        {
+            let thumb = encode_small_jpeg_thumb(&jpeg);
+            return Ok((jpeg, "image/jpeg".to_string(), Some(w), Some(h), thumb));
+        }
+    }
+    let thumb = encode_small_jpeg_thumb(&bytes);
+    Ok((bytes, fallback_mime.to_string(), None, None, thumb))
 }
 
 async fn download_sticker_inner(
@@ -6452,9 +6597,18 @@ fn extract_history_sync(
             let is_stub_revoked = web_msg.revoke_message_timestamp.is_some()
                 || web_msg.message_stub_type == Some(wa::web_message_info::StubType::REVOKE);
 
-            let (text, mut media, quoted_preview, quoted_msg_id, forwarding_score, deleted, poll) =
+            let (text, mut media, quoted_preview, quoted_msg_id, forwarding_score, deleted, poll, contacts) =
                 if is_stub_revoked {
-                    ("Message deleted".to_string(), None, None, None, 0, true, None)
+                    (
+                        "Message deleted".to_string(),
+                        None,
+                        None,
+                        None,
+                        0,
+                        true,
+                        None,
+                        Vec::new(),
+                    )
                 } else if let Some(proto_msg) = web_msg.message.as_option() {
                     let base = proto_msg.get_base_message();
                     if let Some(proto) = base.protocol_message.as_option() {
@@ -6479,10 +6633,11 @@ fn extract_history_sync(
                     }
                     let (t, m, qp, qi, fwd) = extract_proto_content(proto_msg);
                     let p = extract_poll_data(proto_msg, &sender_jid);
-                    if !is_renderable_message(&t, &m, false) && p.is_none() {
+                    let cts = extract_contacts_data(proto_msg);
+                    if !is_renderable_message(&t, &m, false) && p.is_none() && cts.is_empty() {
                         continue;
                     }
-                    (t, m, qp, qi, fwd, false, p)
+                    (t, m, qp, qi, fwd, false, p, cts)
                 } else {
                     continue;
                 };
@@ -6597,6 +6752,7 @@ fn extract_history_sync(
                 starred: web_msg.starred.unwrap_or(false),
                 forwarding_score,
                 poll,
+                contacts,
             };
             messages.push(chat_msg);
         }
@@ -7086,21 +7242,13 @@ fn extract_proto_content(
 
     if let Some(contact) = base.contact_message.as_option() {
         let (quoted, quoted_id, fwd) = extract_context_meta(contact.context_info.as_option());
-        let cname = contact
-            .display_name
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("Contact Card");
-        let phone = contact.vcard.as_deref().and_then(|v| {
-            v.lines()
-                .find(|l| l.starts_with("TEL"))
-                .and_then(|l| l.split(':').nth(1))
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        });
-        let text = match phone {
-            Some(p) => format!("[Contact] {cname} ({p})"),
-            None => format!("[Contact] {cname}"),
+        let parsed = parse_vcard_contact(
+            contact.display_name.as_deref(),
+            contact.vcard.as_deref().unwrap_or(""),
+        );
+        let text = match parsed.phones.first() {
+            Some(p) => format!("[Contact] {} ({p})", parsed.display_name),
+            None => format!("[Contact] {}", parsed.display_name),
         };
         return (text, None, quoted, quoted_id, fwd);
     }
@@ -7113,7 +7261,21 @@ fn extract_proto_content(
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .map(|n| format!("[Contacts] {n} ({count})"))
-            .unwrap_or_else(|| format!("[Contacts] {count} contacts"));
+            .unwrap_or_else(|| {
+                if let Some(first) = contacts.contacts.first() {
+                    let parsed = parse_vcard_contact(
+                        first.display_name.as_deref(),
+                        first.vcard.as_deref().unwrap_or(""),
+                    );
+                    if count > 1 {
+                        format!("[Contacts] {} and {} others", parsed.display_name, count - 1)
+                    } else {
+                        format!("[Contact] {}", parsed.display_name)
+                    }
+                } else {
+                    format!("[Contacts] {count} contacts")
+                }
+            });
         return (label, None, quoted, quoted_id, fwd);
     }
 
@@ -7821,6 +7983,7 @@ mod tests {
                 starred: false,
                 forwarding_score: 0,
                 poll: None,
+                contacts: Vec::new(),
             }
         };
 
@@ -7928,6 +8091,7 @@ mod tests {
             starred: false,
             forwarding_score: 0,
             poll: None,
+            contacts: Vec::new(),
         };
         let (t1, b1, _) = format_message_notification(&policy, &vo_dm).expect("vo generic notif");
         assert_eq!(t1, "Dina");
@@ -7987,4 +8151,102 @@ mod tests {
         assert_eq!(aatt.view_once_media_label(), "Voice message");
         assert_eq!(aatt.view_once_snippet_label(), "View once voice message");
     }
+
+    #[test]
+    fn prepare_outgoing_image_converts_png_and_resizes_oversized_and_detects_retryable_errors() {
+        let mut img = image::RgbaImage::new(2400, 1200);
+        for (x, _, px) in img.enumerate_pixels_mut() {
+            *px = if x < 1200 {
+                image::Rgba([0, 0, 0, 0])
+            } else {
+                image::Rgba([20, 120, 220, 255])
+            };
+        }
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .expect("encode png");
+
+        let (out, mime, w, h, thumb) =
+            prepare_outgoing_image(png_bytes, "png", "image/png").expect("prepare png");
+        assert_eq!(mime, "image/jpeg");
+        assert_eq!((w, h), (Some(2048), Some(1024)));
+        assert!(!thumb.is_empty());
+        let decoded = image::load_from_memory(&out).expect("decode jpeg").to_rgb8();
+        assert_eq!(decoded.dimensions(), (2048, 1024));
+        // Left transparent half must composite onto white instead of black
+        assert!(decoded.get_pixel(10, 10).0[0] > 240);
+
+        let gif_bytes = b"GIF89a\x01\x00\x01\x00\x00\x00\x00;".to_vec();
+        let (gif_out, gif_mime, _, _, _) =
+            prepare_outgoing_image(gif_bytes.clone(), "gif", "image/gif").expect("gif");
+        assert_eq!(gif_mime, "image/gif");
+        assert_eq!(gif_out, gif_bytes);
+
+        assert!(is_retryable_send_error_str(
+            "received a server error response: code=400, text=bad-request, class=None"
+        ));
+        assert!(!is_retryable_send_error_str("Invalid chat JID"));
+    }
+
+    #[test]
+    fn extract_contacts_data_and_proto_content_handle_ios_vcard_and_contacts_array() {
+        let mut single_msg = wa::Message::default();
+        let mut cm = wa::message::ContactMessage::default();
+        cm.display_name = Some("Maya Chen".to_string());
+        cm.vcard = Some(
+            "BEGIN:VCARD\nVERSION:3.0\nFN:Maya Chen\nitem1.TEL;waid=628111222333:+62 811-1222-333\nEND:VCARD"
+                .to_string(),
+        );
+        single_msg.contact_message = MessageField::some(cm.clone());
+
+        let extracted = extract_contacts_data(&single_msg);
+        assert_eq!(extracted.len(), 1);
+        assert_eq!(extracted[0].display_name, "Maya Chen");
+        assert_eq!(extracted[0].phones, vec!["+62 811-1222-333"]);
+        assert_eq!(
+            extracted[0].wa_jid.as_deref(),
+            Some("628111222333@s.whatsapp.net")
+        );
+        let (txt, _, _, _, _) = extract_proto_content(&single_msg);
+        assert_eq!(txt, "[Contact] Maya Chen (+62 811-1222-333)");
+
+        let mut cm2 = wa::message::ContactMessage::default();
+        cm2.display_name = Some("Daniel Park".to_string());
+        cm2.vcard = Some("BEGIN:VCARD\nVERSION:3.0\nFN:Daniel Park\nTEL:+1 555-0102\nEND:VCARD".to_string());
+
+        let mut arr_msg = wa::Message::default();
+        let mut ca = wa::message::ContactsArrayMessage::default();
+        ca.contacts = vec![cm, cm2];
+        arr_msg.contacts_array_message = MessageField::some(ca);
+
+        let arr_extracted = extract_contacts_data(&arr_msg);
+        assert_eq!(arr_extracted.len(), 2);
+        assert_eq!(arr_extracted[1].display_name, "Daniel Park");
+        let (arr_txt, _, _, _, _) = extract_proto_content(&arr_msg);
+        assert_eq!(arr_txt, "[Contacts] Maya Chen and 1 others");
+    }
+}
+
+fn extract_contacts_data(msg: &wa::Message) -> Vec<SharedContact> {
+    let base = msg.get_base_message();
+    if let Some(c) = base.contact_message.as_option() {
+        return vec![parse_vcard_contact(
+            c.display_name.as_deref(),
+            c.vcard.as_deref().unwrap_or(""),
+        )];
+    }
+    if let Some(ca) = base.contacts_array_message.as_option() {
+        return ca
+            .contacts
+            .iter()
+            .map(|c| {
+                parse_vcard_contact(
+                    c.display_name.as_deref(),
+                    c.vcard.as_deref().unwrap_or(""),
+                )
+            })
+            .collect();
+    }
+    Vec::new()
 }

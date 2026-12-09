@@ -5,9 +5,9 @@ use crate::cache::UiCache;
 use crate::links::WaLinkTarget;
 use crate::model::{
     ChatMessage, ChatPresenceInfo, MediaAttachment, MediaKind, MessageStatus, ReplyContext,
-    SavedSticker, TypingActivity, UiCommand, decode_oriented_resized_image, format_date_separator,
-    format_media_duration, format_message_time, format_timestamp_cluster, media_preview_path,
-    write_jpeg_preview_atomic,
+    SavedSticker, SharedContact, TypingActivity, UiCommand, decode_oriented_resized_image,
+    format_date_separator, format_media_duration, format_message_time, format_timestamp_cluster,
+    media_preview_path, write_jpeg_preview_atomic,
 };
 use crate::prefs::MascotStyle;
 use crate::ui::avatars::AvatarCache;
@@ -16,10 +16,10 @@ use crate::ui::icons::{
     paint_chevron_down, paint_chevron_left, paint_chevron_up, paint_close_icon,
     paint_download_icon, paint_eye_slash_icon, paint_forward_icon, paint_ink_centered_text,
     paint_ios_action_icon, paint_mic_icon, paint_pause_icon, paint_photo_icon, paint_play_icon,
-    paint_plus_icon, paint_receipt_ticks, paint_send_arrow_icon,
-    paint_star_icon, paint_sticker_icon, paint_view_once_icon, paint_volume_icon,
-    paint_wa_send_icon, pill_button, small_pill_button, truncate_chars_ellipsis, truncate_to_width,
-    wide_pill_button,
+    paint_plus_icon, paint_receipt_ticks, paint_search_icon, paint_send_arrow_icon,
+    paint_star_icon, paint_sticker_icon, paint_sync_icon, paint_view_once_icon,
+    paint_volume_icon, paint_wa_send_icon, pill_button, small_pill_button,
+    truncate_chars_ellipsis, truncate_to_width, wide_pill_button,
 };
 use crate::ui::mascot::{CatAnimOpts, CatPose, paint_interactive_mascot};
 use crate::ui::theme::WaPalette;
@@ -692,10 +692,21 @@ pub enum ChatAction {
         message_secret: Vec<u8>,
         selected_options: Vec<String>,
     },
-    SendContact {
+    SendContacts {
         chat_jid: String,
+        contacts: Vec<(String, String)>,
+    },
+    OpenContactChat {
+        jid: String,
         display_name: String,
-        phone: String,
+    },
+    CopyText {
+        text: String,
+        toast: String,
+    },
+    ResendMessage {
+        chat_jid: String,
+        msg_id: String,
     },
     SendVoiceNote {
         chat_jid: String,
@@ -710,6 +721,7 @@ pub enum ChatAction {
         chat_jid: String,
         msg_id: String,
     },
+    PasteClipboard,
     SaveMedia {
         chat_jid: String,
         msg_id: String,
@@ -2276,14 +2288,14 @@ pub fn render_chat_composer(
     let edit_id = ui.make_persistent_id("wa_composer_input");
     state.last_composer_edit_id = Some(edit_id);
     let focused_id = ui.memory(|m| m.focused());
-    let composer_paste_eligible =
-        !modal_open && (focused_id.is_none() || focused_id == Some(edit_id));
+    let image_paste_eligible = !modal_open && !state.show_search;
+    let text_paste_eligible = !modal_open && (focused_id.is_none() || focused_id == Some(edit_id));
     if ui.input(|i| i.modifiers.ctrl || i.modifiers.command) {
         state.last_ctrl_down_at = Some(std::time::Instant::now());
     }
 
     // Handle Ctrl+V OS Clipboard Text / Image / File Paste directly in the composer
-    if composer_paste_eligible {
+    if image_paste_eligible {
         let now = std::time::Instant::now();
         let events = ui.input(|i| i.events.clone());
         for ev in events {
@@ -2299,8 +2311,8 @@ pub fn render_chat_composer(
                     }
                 }
                 egui::Event::Paste(pasted_text) => {
-                    state.last_paste_handled_at = Some(now);
-                    if focused_id.is_none() && !pasted_text.is_empty() {
+                    if text_paste_eligible && focused_id.is_none() && !pasted_text.is_empty() {
+                        state.last_paste_handled_at = Some(now);
                         state.draft.push_str(&pasted_text);
                         state.composer_focus_requested = true;
                     }
@@ -2311,20 +2323,7 @@ pub fn render_chat_composer(
                     modifiers,
                     ..
                 } if modifiers.ctrl || modifiers.command => {
-                    if state
-                        .last_paste_handled_at
-                        .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(150))
-                    {
-                        let paths = crate::clipboard::read_clipboard_images_or_files(media_dir);
-                        if !paths.is_empty() {
-                            for p in paths {
-                                state.pending_attachments.push((p, false));
-                            }
-                            state.show_attach_menu = false;
-                            state.last_paste_handled_at = Some(now);
-                            state.composer_focus_requested = true;
-                        }
-                    }
+                    try_os_clipboard_paste(state, media_dir, now, 150);
                 }
                 egui::Event::Key {
                     key: egui::Key::V,
@@ -2337,20 +2336,7 @@ pub fn render_chat_composer(
                         .last_ctrl_down_at
                         .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(350)) =>
                 {
-                    if state
-                        .last_paste_handled_at
-                        .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(400))
-                    {
-                        let paths = crate::clipboard::read_clipboard_images_or_files(media_dir);
-                        if !paths.is_empty() {
-                            for p in paths {
-                                state.pending_attachments.push((p, false));
-                            }
-                            state.show_attach_menu = false;
-                            state.last_paste_handled_at = Some(now);
-                            state.composer_focus_requested = true;
-                        }
-                    }
+                    try_os_clipboard_paste(state, media_dir, now, 400);
                 }
                 _ => {}
             }
@@ -3509,7 +3495,7 @@ pub fn render_chat_composer(
                         {
                             state.show_attach_menu = false;
                             if let Some(p) = rfd::FileDialog::new()
-                                .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif"])
+                                .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif", "bmp"])
                                 .pick_file()
                             {
                                 action = ChatAction::SendSticker {
@@ -4837,15 +4823,7 @@ pub fn render_chat_messages(
         action = ChatAction::OpenProfile(chat_jid.to_string());
     }
     if canvas_paste {
-        let pasted = crate::clipboard::read_clipboard_images_or_files(
-            &chat_jid_media_dir_fallback(cache, messages),
-        );
-        if !pasted.is_empty() {
-            for p in pasted {
-                state.pending_attachments.push((p, false));
-            }
-            state.composer_focus_requested = true;
-        }
+        action = ChatAction::PasteClipboard;
     }
     if canvas_close_chat {
         action = ChatAction::CloseChat;
@@ -5659,15 +5637,26 @@ pub fn render_chat_messages(
     action
 }
 
-fn chat_jid_media_dir_fallback(_cache: &UiCache, messages: &[ChatMessage]) -> PathBuf {
-    messages
-        .iter()
-        .rev()
-        .filter_map(|m| m.media.as_ref().and_then(|a| a.local_path.as_ref()))
-        .filter_map(|p| p.parent())
-        .next()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("data/media"))
+fn try_os_clipboard_paste(
+    state: &mut ChatViewState,
+    media_dir: &Path,
+    now: std::time::Instant,
+    cooldown_ms: u64,
+) {
+    if state
+        .last_paste_handled_at
+        .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(cooldown_ms))
+    {
+        let paths = crate::clipboard::read_clipboard_images_or_files(media_dir);
+        if !paths.is_empty() {
+            for p in paths {
+                state.pending_attachments.push((p, false));
+            }
+            state.show_attach_menu = false;
+            state.last_paste_handled_at = Some(now);
+            state.composer_focus_requested = true;
+        }
+    }
 }
 
 fn is_same_burst(prev: &ChatMessage, cur: &ChatMessage) -> bool {
@@ -5715,10 +5704,33 @@ pub struct ReactionDetailsModal {
 #[derive(Debug, Clone, Default)]
 pub struct ContactModalState {
     pub search: String,
-    pub display_name: String,
-    pub phone: String,
-    pub error: Option<String>,
+    pub selected: Vec<(String, String)>,
     pub cached_candidates: Option<(String, u64, Vec<(String, String)>)>,
+}
+
+fn paint_resend_icon_button(ui: &mut egui::Ui, pal: &WaPalette, err: &str) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    let fill = if resp.hovered() {
+        pal.danger.gamma_multiply(0.24)
+    } else {
+        pal.danger.gamma_multiply(0.13)
+    };
+    ui.painter().circle_filled(rect.center(), 10.5, fill);
+    ui.painter().circle_stroke(
+        rect.center(),
+        10.5,
+        Stroke::new(1.0, pal.danger.gamma_multiply(0.55)),
+    );
+    paint_sync_icon(ui.painter(), rect.center(), 11.5, pal.danger);
+    let clicked = resp.clicked();
+    let tip = if err.trim().is_empty() {
+        "Resend".to_string()
+    } else {
+        format!("Resend: {err}")
+    };
+    resp.on_hover_text(tip);
+    clicked
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6836,6 +6848,24 @@ fn render_media_album_bubble(
                         inner_resp.scroll_to_me(Some(Align::Center));
                         *scrolled_target_rect = Some(inner_resp.rect);
                     }
+                    if let Some((failed_id, failed_err)) = album_msgs.iter().rev().find_map(|m| {
+                        if let MessageStatus::Failed(ref err) = m.status {
+                            Some((m.id.clone(), err.clone()))
+                        } else {
+                            None
+                        }
+                    }) {
+                        ui.add_space(if any_starred { 18.0 } else { 14.0 });
+                        ui.vertical(|ui| {
+                            ui.add_space(((inner_resp.rect.height() - 22.0) * 0.5).max(0.0));
+                            if paint_resend_icon_button(ui, pal, &failed_err) {
+                                action = Some(ChatAction::ResendMessage {
+                                    chat_jid: first.chat_jid.clone(),
+                                    msg_id: failed_id,
+                                });
+                            }
+                        });
+                    }
                 });
 
                 if !combined_reactions.is_empty() {
@@ -7453,8 +7483,21 @@ fn render_imessage_bubble(
                                 MediaKind::Image | MediaKind::Video | MediaKind::Sticker
                             )
                     });
+                    let bubble_h = inner_resp.rect.height();
                     if !is_clickable_media && !quote_hovered && !link_hovered {
                         inner_resp.on_hover_text(&hover_tip);
+                    }
+                    if let MessageStatus::Failed(ref err) = msg.status {
+                        ui.add_space(if msg.starred { 18.0 } else { 14.0 });
+                        ui.vertical(|ui| {
+                            ui.add_space(((bubble_h - 22.0) * 0.5).max(0.0));
+                            if paint_resend_icon_button(ui, pal, err) {
+                                action = Some(ChatAction::ResendMessage {
+                                    chat_jid: msg.chat_jid.clone(),
+                                    msg_id: msg.id.clone(),
+                                });
+                            }
+                        });
                     }
                 });
 
@@ -10128,7 +10171,15 @@ fn render_bubble_inner(
         });
     }
 
-    let raw_body = if !msg.text.trim().is_empty() {
+    if !msg.contacts.is_empty() && !msg.deleted {
+        if let Some(card_act) = render_contact_cards_block(ui, pal, msg, text_color, meta_color) {
+            action = Some(card_act);
+        }
+    }
+
+    let raw_body = if !msg.contacts.is_empty() && !msg.deleted {
+        ""
+    } else if !msg.text.trim().is_empty() {
         msg.text.as_str()
     } else if let Some(cap) = msg.media.as_ref().and_then(|m| m.caption.as_deref())
         && !cap.trim().is_empty()
@@ -10593,8 +10644,9 @@ fn estimate_outgoing_content_width(
     }
 
     let mut w = 0.0_f32;
-    if msg.poll.is_some() {
-        w = w.max(256.0_f32.min(max_bubble_w));
+    let has_contacts = !msg.contacts.is_empty() && !msg.deleted;
+    if msg.poll.is_some() || has_contacts {
+        w = w.max(240.0_f32.min(max_bubble_w));
     }
     if msg.is_forwarded() {
         let fwd_label = if msg.is_frequently_forwarded() {
@@ -10647,7 +10699,7 @@ fn estimate_outgoing_content_width(
             w = w.max(card_sz.x + 2.0);
         }
     }
-    if !msg.text.is_empty() {
+    if !msg.text.is_empty() && !has_contacts {
         let mention_fn = |digits: &str| cache.resolve_mention_target(digits);
         let fw = crate::ui::wa_format::estimate_formatted_width(
             painter.ctx(),
@@ -11409,131 +11461,417 @@ pub fn render_composer_modals(
     }
 
     if let Some(mut modal) = state.contact_modal.take() {
+        let open_id = ctx.viewport_id().0.with("wa_contact_modal_open");
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             return action;
         }
-        let mut keep = true;
         let mut close_now = false;
         let screen = ctx.content_rect();
-        let w = (screen.width() - 32.0).clamp(260.0, 400.0);
-        egui::Window::new("Send Contact")
-            .collapsible(false)
-            .resizable(false)
-            .fixed_size(Vec2::new(w, 0.0))
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .open(&mut keep)
+        let dark = pal.bg_surface.r() < 128;
+        let open_t = egui::emath::easing::cubic_out(ctx.animate_bool_with_time(open_id, true, 0.16));
+        if open_t < 0.99 {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
+
+        let card_w = (screen.width() - 32.0).clamp(300.0, 396.0).round();
+        let inner_w = card_w - 36.0;
+        let chips_h = if modal.selected.is_empty() { 0.0 } else { 32.0 };
+        let non_scroll_h = 166.0 + chips_h;
+        let max_scroll_h = (screen.height() - 36.0 - non_scroll_h).max(120.0);
+        let list_h = 264.0_f32.clamp(120.0, max_scroll_h).round();
+        let card_h = (non_scroll_h + list_h).round();
+        let card_pos = pos2(
+            (screen.left() + (screen.width() - card_w) * 0.5).round(),
+            (screen.top() + (screen.height() - card_h) * 0.5).round(),
+        );
+
+        egui::Area::new(ctx.viewport_id().0.with("wa_contact_scrim"))
+            .order(egui::Order::Middle)
+            .fade_in(false)
+            .fixed_pos(screen.min)
             .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing.y = 7.0;
-                ui.add(
-                    egui::TextEdit::singleline(&mut modal.search)
-                        .hint_text("Search existing contacts...")
-                        .desired_width(f32::INFINITY),
+                ui.set_min_size(screen.size());
+                ui.set_max_size(screen.size());
+                let scrim_a = ((if dark { 128.0 } else { 72.0 }) * open_t) as u8;
+                ui.painter().rect_filled(
+                    screen,
+                    CornerRadius::ZERO,
+                    Color32::from_rgba_unmultiplied(0, 0, 0, scrim_a),
                 );
-                let needs_refresh = modal
-                    .cached_candidates
-                    .as_ref()
-                    .is_none_or(|(q, rev, _)| q != &modal.search || *rev != cache.revision);
-                if needs_refresh {
-                    let q = modal.search.trim().to_lowercase();
-                    let mut candidates: Vec<(String, String)> = Vec::new();
-                    for (jid, cname) in &cache.contacts {
-                        if jid.ends_with("@s.whatsapp.net") {
-                            let phone = jid.split('@').next().unwrap_or("");
-                            if !phone.is_empty()
-                                && (q.is_empty()
-                                    || crate::cache::contains_case_insensitive(cname, &q)
-                                    || phone.contains(&q))
-                            {
-                                candidates.push((cname.clone(), phone.to_string()));
+                let scrim_resp = ui.interact(
+                    screen,
+                    ctx.viewport_id().0.with("wa_contact_scrim_hit"),
+                    Sense::click(),
+                );
+                if scrim_resp.clicked() {
+                    close_now = true;
+                }
+            });
+
+        let shadow = egui::epaint::Shadow {
+            offset: [0, 8],
+            blur: 24,
+            spread: 0,
+            color: Color32::from_rgba_unmultiplied(0, 0, 0, if dark { 110 } else { 36 }),
+        };
+
+        egui::Area::new(ctx.viewport_id().0.with("wa_contact_card"))
+            .order(egui::Order::Foreground)
+            .fade_in(false)
+            .fixed_pos(card_pos)
+            .show(ctx, |ui| {
+                if ui.is_sizing_pass() {
+                    ctx.request_discard("contact_modal_sizing");
+                }
+                ui.set_opacity(open_t);
+                egui::Frame::new()
+                    .fill(pal.bg_surface)
+                    .stroke(Stroke::new(1.0, pal.divider))
+                    .corner_radius(CornerRadius::same(16))
+                    .inner_margin(egui::Margin::same(18))
+                    .shadow(shadow)
+                    .show(ui, |ui| {
+                        ui.set_width(inner_w);
+                        ui.set_max_width(inner_w);
+                        ui.spacing_mut().item_spacing.y = 0.0;
+
+                        // Header row
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(inner_w, 36.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                    ui.label(
+                                        RichText::new("Send Contact")
+                                            .size(16.0)
+                                            .strong()
+                                            .color(pal.text_primary),
+                                    );
+                                    let sub = if modal.selected.is_empty() {
+                                        "Choose contacts from your list".to_string()
+                                    } else if modal.selected.len() == 1 {
+                                        "1 contact selected".to_string()
+                                    } else {
+                                        format!("{} contacts selected", modal.selected.len())
+                                    };
+                                    ui.label(RichText::new(sub).size(11.5).color(pal.text_muted));
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let (cr, cresp) =
+                                        ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+                                    let cresp = cresp.on_hover_cursor(CursorIcon::PointingHand);
+                                    if cresp.hovered() {
+                                        ui.painter().circle_filled(cr.center(), 13.0, pal.bg_hover);
+                                    }
+                                    paint_close_icon(ui.painter(), cr.center(), 12.0, pal.text_muted);
+                                    if cresp.clicked() {
+                                        close_now = true;
+                                    }
+                                });
+                            },
+                        );
+
+                        ui.add_space(10.0);
+
+                        // Clean search box
+                        egui::Frame::new()
+                            .fill(pal.bg_elevated)
+                            .stroke(Stroke::new(1.0, pal.border_interactive))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(egui::Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.set_width((inner_w - 20.0).max(160.0));
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    let (sr, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                                    paint_search_icon(ui.painter(), sr.center(), 14.0, pal.text_muted);
+                                    let has_q = !modal.search.is_empty();
+                                    let clear_space = if has_q { 24.0 } else { 0.0 };
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut modal.search)
+                                            .frame(egui::Frame::NONE)
+                                            .hint_text("Search contacts...")
+                                            .desired_width((ui.available_width() - clear_space).max(80.0)),
+                                    );
+                                    if has_q {
+                                        let (clr_r, clr_resp) =
+                                            ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+                                        let clr_resp = clr_resp.on_hover_cursor(CursorIcon::PointingHand);
+                                        if clr_resp.hovered() {
+                                            ui.painter().circle_filled(clr_r.center(), 8.5, pal.bg_hover);
+                                        }
+                                        paint_close_icon(ui.painter(), clr_r.center(), 9.0, pal.text_muted);
+                                        if clr_resp.clicked() {
+                                            modal.search.clear();
+                                        }
+                                    }
+                                });
+                            });
+
+                        if !modal.selected.is_empty() {
+                            ui.add_space(8.0);
+                            let mut remove_idx: Option<usize> = None;
+                            egui::ScrollArea::horizontal()
+                                .id_salt("wa_contact_selected_chips")
+                                .max_height(24.0)
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        for (idx, (sname, _)) in modal.selected.iter().enumerate() {
+                                            if small_pill_button(
+                                                ui,
+                                                &format!("{sname} x"),
+                                                pal.accent_soft,
+                                                pal.text_primary,
+                                                Stroke::new(1.0, pal.accent),
+                                                10,
+                                                Vec2::new(0.0, 22.0),
+                                            )
+                                            .clicked()
+                                            {
+                                                remove_idx = Some(idx);
+                                            }
+                                        }
+                                    });
+                                });
+                            if let Some(idx) = remove_idx {
+                                modal.selected.remove(idx);
                             }
                         }
-                    }
-                    candidates.sort_by(|a, b| a.0.cmp(&b.0));
-                    candidates.truncate(24);
-                    modal.cached_candidates =
-                        Some((modal.search.clone(), cache.revision, candidates));
-                }
-                let mut picked_contact: Option<(String, String)> = None;
-                if let Some((_, _, ref candidates)) = modal.cached_candidates
-                    && !candidates.is_empty()
-                {
-                    egui::ScrollArea::vertical()
-                        .max_height(130.0)
-                        .show(ui, |ui| {
-                            for (cname, phone) in candidates {
-                                if ui.button(format!("{cname}  (+{phone})")).clicked() {
-                                    picked_contact = Some((cname.clone(), format!("+{phone}")));
-                                }
+
+                        ui.add_space(10.0);
+
+                        let needs_refresh = modal
+                            .cached_candidates
+                            .as_ref()
+                            .is_none_or(|(q, rev, _)| q != &modal.search || *rev != cache.revision);
+                        if needs_refresh {
+                            let candidates = collect_contact_picker_candidates(cache, &modal.search);
+                            modal.cached_candidates =
+                                Some((modal.search.clone(), cache.revision, candidates));
+                        }
+
+                        let mut toggle_candidate: Option<(String, String)> = None;
+                        if let Some((_, _, ref candidates)) = modal.cached_candidates {
+                            let total = candidates.len();
+                            egui::ScrollArea::vertical()
+                                .id_salt("wa_contact_picker_list")
+                                .max_height(list_h)
+                                .auto_shrink([false, false])
+                                .show_rows(ui, 48.0, total, |ui, range| {
+                                    ui.set_width(inner_w);
+                                    if total == 0 {
+                                        ui.add_space(28.0);
+                                        ui.vertical_centered(|ui| {
+                                            let msg_txt = if modal.search.trim().is_empty() {
+                                                "No contacts available yet"
+                                            } else {
+                                                "No matching contacts"
+                                            };
+                                            ui.label(
+                                                RichText::new(msg_txt)
+                                                    .size(12.5)
+                                                    .color(pal.text_muted),
+                                            );
+                                        });
+                                        return;
+                                    }
+                                    ui.spacing_mut().item_spacing.y = 4.0;
+                                    for idx in range {
+                                        let (ref cname, ref phone_digits) = candidates[idx];
+                                        let formatted_phone = format!("+{phone_digits}");
+                                        let is_sel =
+                                            modal.selected.iter().any(|(_, p)| p == &formatted_phone);
+                                        let (row_r, row_resp) = ui.allocate_exact_size(
+                                            Vec2::new(inner_w, 44.0),
+                                            Sense::click(),
+                                        );
+                                        let row_resp = row_resp.on_hover_cursor(CursorIcon::PointingHand);
+                                        let row_fill = if is_sel {
+                                            pal.accent_soft
+                                        } else if row_resp.hovered() {
+                                            pal.bg_hover
+                                        } else {
+                                            Color32::TRANSPARENT
+                                        };
+                                        if row_fill != Color32::TRANSPARENT {
+                                            ui.painter().rect_filled(
+                                                row_r,
+                                                CornerRadius::same(10),
+                                                row_fill,
+                                            );
+                                        }
+                                        if is_sel {
+                                            ui.painter().rect_stroke(
+                                                row_r,
+                                                CornerRadius::same(10),
+                                                Stroke::new(1.0, pal.accent.gamma_multiply(0.55)),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                        }
+
+                                        // Left circular initial badge
+                                        let av_c = pos2(row_r.left() + 24.0, row_r.center().y);
+                                        let av_bg = if is_sel { pal.accent } else { pal.accent_soft };
+                                        let av_fg = if is_sel { Color32::WHITE } else { pal.accent };
+                                        ui.painter().circle_filled(av_c, 16.0, av_bg);
+                                        let initial = cname
+                                            .chars()
+                                            .find(|c| c.is_alphanumeric())
+                                            .map(|c| c.to_uppercase().to_string())
+                                            .unwrap_or_else(|| "#".to_string());
+                                        paint_ink_centered_text(
+                                            ui.painter(),
+                                            av_c,
+                                            initial,
+                                            FontId::proportional(13.0),
+                                            av_fg,
+                                        );
+
+                                        // Right selection circle + checkmark
+                                        let chk_c = pos2(row_r.right() - 18.0, row_r.center().y);
+                                        if is_sel {
+                                            ui.painter().circle_filled(chk_c, 9.0, pal.accent);
+                                            ui.painter().add(egui::epaint::PathShape::line(
+                                                vec![
+                                                    pos2(chk_c.x - 4.0, chk_c.y + 0.2),
+                                                    pos2(chk_c.x - 1.2, chk_c.y + 3.0),
+                                                    pos2(chk_c.x + 4.2, chk_c.y - 3.0),
+                                                ],
+                                                Stroke::new(1.8, Color32::WHITE),
+                                            ));
+                                        } else {
+                                            ui.painter().circle_stroke(
+                                                chk_c,
+                                                9.0,
+                                                Stroke::new(1.25, pal.border_interactive),
+                                            );
+                                        }
+
+                                        // Name & optional phone line (avoid duplicating unnamed numbers)
+                                        let text_x = row_r.left() + 48.0;
+                                        let text_max_w = (row_r.right() - 34.0 - text_x).max(60.0);
+                                        let show_sub = !is_numeric_contact_label(cname)
+                                            && cname != &formatted_phone;
+                                        let name_clipped = truncate_to_width(
+                                            ui.painter(),
+                                            cname,
+                                            &FontId::proportional(13.0),
+                                            text_max_w,
+                                        );
+                                        let name_galley = ui.painter().layout_no_wrap(
+                                            name_clipped,
+                                            FontId::proportional(13.0),
+                                            pal.text_primary,
+                                        );
+                                        if show_sub {
+                                            let top_y = row_r.center().y - name_galley.size().y * 0.95;
+                                            ui.painter().galley(
+                                                pos2(text_x, top_y),
+                                                name_galley,
+                                                pal.text_primary,
+                                            );
+                                            let phone_clipped = truncate_to_width(
+                                                ui.painter(),
+                                                &formatted_phone,
+                                                &FontId::proportional(11.5),
+                                                text_max_w,
+                                            );
+                                            let phone_galley = ui.painter().layout_no_wrap(
+                                                phone_clipped,
+                                                FontId::proportional(11.5),
+                                                pal.text_muted,
+                                            );
+                                            ui.painter().galley(
+                                                pos2(text_x, row_r.center().y + 1.5),
+                                                phone_galley,
+                                                pal.text_muted,
+                                            );
+                                        } else {
+                                            ui.painter().galley(
+                                                pos2(
+                                                    text_x,
+                                                    row_r.center().y - name_galley.size().y * 0.5,
+                                                ),
+                                                name_galley,
+                                                pal.text_primary,
+                                            );
+                                        }
+
+                                        if row_resp.clicked() {
+                                            toggle_candidate =
+                                                Some((cname.clone(), formatted_phone));
+                                        }
+                                    }
+                                });
+                        }
+                        if let Some((cname, phone)) = toggle_candidate {
+                            if let Some(idx) = modal.selected.iter().position(|(_, p)| p == &phone) {
+                                modal.selected.remove(idx);
+                            } else {
+                                modal.selected.push((cname, phone));
+                            }
+                        }
+
+                        ui.add_space(12.0);
+
+                        let can_send = !modal.selected.is_empty();
+                        let send_lbl = if modal.selected.len() > 1 {
+                            format!("Send ({})", modal.selected.len())
+                        } else {
+                            "Send".to_string()
+                        };
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let send_bg = if can_send {
+                                pal.accent
+                            } else {
+                                pal.accent.gamma_multiply(0.38)
+                            };
+                            let send_fg = if can_send {
+                                Color32::WHITE
+                            } else {
+                                Color32::WHITE.gamma_multiply(0.70)
+                            };
+                            if pill_button(
+                                ui,
+                                &send_lbl,
+                                send_bg,
+                                send_fg,
+                                Stroke::NONE,
+                                9,
+                                Vec2::new(104.0, 32.0),
+                                can_send,
+                            )
+                            .clicked()
+                                && can_send
+                            {
+                                action = ChatAction::SendContacts {
+                                    chat_jid: chat_jid.to_string(),
+                                    contacts: modal.selected.clone(),
+                                };
+                                close_now = true;
+                            }
+                            if pill_button(
+                                ui,
+                                "Cancel",
+                                pal.bg_elevated,
+                                pal.text_primary,
+                                Stroke::new(1.0, pal.border_interactive),
+                                9,
+                                Vec2::new(82.0, 32.0),
+                                true,
+                            )
+                            .clicked()
+                            {
+                                close_now = true;
                             }
                         });
-                    ui.separator();
-                }
-                if let Some((cname, phone)) = picked_contact {
-                    modal.display_name = cname;
-                    modal.phone = phone;
-                    modal.error = None;
-                }
-                ui.label(RichText::new("Name").size(11.5).color(pal.text_muted));
-                ui.add(
-                    egui::TextEdit::singleline(&mut modal.display_name)
-                        .hint_text("Contact full name")
-                        .desired_width(f32::INFINITY),
-                );
-                ui.label(RichText::new("Phone number").size(11.5).color(pal.text_muted));
-                ui.add(
-                    egui::TextEdit::singleline(&mut modal.phone)
-                        .hint_text("e.g. +628123456789")
-                        .desired_width(f32::INFINITY),
-                );
-                if let Some(err) = &modal.error {
-                    ui.label(RichText::new(err).size(11.5).color(pal.danger));
-                }
-                ui.horizontal(|ui| {
-                    if pill_button(
-                        ui,
-                        "Cancel",
-                        pal.bg_elevated,
-                        pal.text_primary,
-                        Stroke::new(1.0, pal.border_interactive),
-                        8,
-                        Vec2::new(82.0, 30.0),
-                        true,
-                    )
-                    .clicked()
-                    {
-                        close_now = true;
-                    }
-                    if pill_button(
-                        ui,
-                        "Send Contact",
-                        pal.accent,
-                        Color32::WHITE,
-                        Stroke::NONE,
-                        8,
-                        Vec2::new(110.0, 30.0),
-                        true,
-                    )
-                    .clicked()
-                    {
-                        let dname = modal.display_name.trim().to_string();
-                        let ph = modal.phone.trim().to_string();
-                        let digits: String = ph.chars().filter(|c| c.is_ascii_digit()).collect();
-                        if dname.is_empty() {
-                            modal.error = Some("Enter contact name.".to_string());
-                        } else if digits.len() < 5 {
-                            modal.error = Some("Enter a valid phone number.".to_string());
-                        } else {
-                            action = ChatAction::SendContact {
-                                chat_jid: chat_jid.to_string(),
-                                display_name: dname,
-                                phone: ph,
-                            };
-                            close_now = true;
-                        }
-                    }
-                });
+                    });
             });
-        if keep && !close_now {
+
+        if !close_now {
             state.contact_modal = Some(modal);
         }
         return action;
@@ -13310,6 +13648,263 @@ pub fn render_sticker_action_modal(
     action
 }
 
+fn resolve_picker_phone(jid: &str, lid_to_pn: &HashMap<String, String>) -> Option<String> {
+    let bare = crate::cache::strip_device_suffix(jid);
+    if bare.ends_with("@s.whatsapp.net") {
+        let user = bare.split('@').next().unwrap_or("");
+        let digits: String = user.chars().filter(|c| c.is_ascii_digit()).collect();
+        if digits.len() >= 5 && digits.chars().any(|c| c != '0') {
+            return Some(digits);
+        }
+    } else if bare.ends_with("@lid")
+        && let Some(pn_jid) = lid_to_pn.get(&bare)
+    {
+        return resolve_picker_phone(pn_jid, lid_to_pn);
+    }
+    None
+}
+
+fn is_numeric_contact_label(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.is_empty()
+        || trimmed.starts_with('+')
+        || trimmed
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == ' ' || c == '-')
+}
+
+fn collect_contact_picker_candidates(cache: &UiCache, query: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut seen_phones = HashSet::new();
+    for (jid, name, phone_sub) in crate::ui::sidebar::collect_new_chat_contacts(cache, query) {
+        let phone = resolve_picker_phone(&jid, &cache.lid_to_pn).or_else(|| {
+            let digits: String = phone_sub.chars().filter(|c| c.is_ascii_digit()).collect();
+            (digits.len() >= 6).then_some(digits)
+        });
+        if let Some(phone_digits) = phone
+            && seen_phones.insert(phone_digits.clone())
+        {
+            out.push((name, phone_digits));
+        }
+    }
+    out
+}
+
+fn render_contact_cards_block(
+    ui: &mut egui::Ui,
+    pal: &WaPalette,
+    msg: &ChatMessage,
+    text_color: Color32,
+    meta_color: Color32,
+) -> Option<ChatAction> {
+    let mut action = None;
+    let card_w = ui.available_width().clamp(196.0, 240.0);
+    let on_dark_bubble =
+        (u16::from(text_color.r()) + u16::from(text_color.g()) + u16::from(text_color.b())) > 380;
+    let divider_col = text_color.gamma_multiply(0.16);
+    let hover_fill = text_color.gamma_multiply(0.10);
+    let av_bg = if on_dark_bubble {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 34)
+    } else {
+        pal.accent_soft
+    };
+    let av_fg = if on_dark_bubble {
+        text_color
+    } else {
+        pal.accent
+    };
+
+    let mut paint_single_card = |ui: &mut egui::Ui, contact: &SharedContact| {
+        ui.vertical(|ui| {
+            ui.set_width(card_w);
+            ui.spacing_mut().item_spacing.y = 6.0;
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                let (av_r, _) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
+                ui.painter().circle_filled(av_r.center(), 18.0, av_bg);
+                let initial = contact
+                    .display_name
+                    .chars()
+                    .find(|c| !c.is_whitespace())
+                    .map(|c| c.to_uppercase().to_string())
+                    .unwrap_or_else(|| "?".to_string());
+                paint_ink_centered_text(
+                    ui.painter(),
+                    av_r.center(),
+                    initial,
+                    FontId::proportional(14.5),
+                    av_fg,
+                );
+
+                ui.vertical(|ui| {
+                    ui.set_max_width((card_w - 48.0).max(90.0));
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&contact.display_name)
+                                .size(13.5)
+                                .strong()
+                                .color(text_color),
+                        )
+                        .truncate(),
+                    );
+                    let sub = contact
+                        .phones
+                        .first()
+                        .map(|s| s.as_str())
+                        .unwrap_or("WhatsApp Contact");
+                    ui.add(
+                        egui::Label::new(RichText::new(sub).size(11.5).color(meta_color))
+                            .truncate(),
+                    );
+                });
+            });
+
+            if contact.wa_jid.is_some() || !contact.phones.is_empty() {
+                let (div_r, _) = ui.allocate_exact_size(Vec2::new(card_w, 1.0), Sense::hover());
+                ui.painter().line_segment(
+                    [pos2(div_r.left(), div_r.center().y), pos2(div_r.right(), div_r.center().y)],
+                    Stroke::new(1.0, divider_col),
+                );
+
+                let has_msg = contact.wa_jid.is_some();
+                let has_copy = !contact.phones.is_empty();
+                let btn_count = usize::from(has_msg) + usize::from(has_copy);
+                let strip_h = 26.0;
+                let (strip_r, _) =
+                    ui.allocate_exact_size(Vec2::new(card_w, strip_h), Sense::hover());
+                let each_w = if btn_count > 1 {
+                    (strip_r.width() - 1.0) * 0.5
+                } else {
+                    strip_r.width()
+                };
+                let mut cursor_x = strip_r.left();
+
+                if let Some(ref wa_jid) = contact.wa_jid {
+                    let btn_r = Rect::from_min_size(
+                        pos2(cursor_x, strip_r.top()),
+                        Vec2::new(each_w, strip_h),
+                    );
+                    let resp = ui
+                        .interact(
+                            btn_r,
+                            ui.scope_id().with(("wa_contact_msg", &msg.id, &contact.display_name)),
+                            Sense::click(),
+                        )
+                        .on_hover_cursor(CursorIcon::PointingHand);
+                    if resp.hovered() {
+                        ui.painter().rect_filled(btn_r, CornerRadius::same(7), hover_fill);
+                    }
+                    let g = ui.painter().layout_no_wrap(
+                        "Message".to_string(),
+                        FontId::proportional(12.5),
+                        text_color,
+                    );
+                    ui.painter().galley(
+                        pos2(
+                            btn_r.center().x - g.size().x * 0.5,
+                            btn_r.center().y - g.size().y * 0.5,
+                        ),
+                        g,
+                        text_color,
+                    );
+                    if resp.clicked() {
+                        action = Some(ChatAction::OpenContactChat {
+                            jid: wa_jid.clone(),
+                            display_name: contact.display_name.clone(),
+                        });
+                    }
+                    cursor_x += each_w;
+                }
+
+                if has_msg && has_copy {
+                    ui.painter().line_segment(
+                        [
+                            pos2(cursor_x + 0.5, strip_r.top() + 4.0),
+                            pos2(cursor_x + 0.5, strip_r.bottom() - 4.0),
+                        ],
+                        Stroke::new(1.0, divider_col),
+                    );
+                    cursor_x += 1.0;
+                }
+
+                if let Some(phone) = contact.phones.first() {
+                    let btn_r = Rect::from_min_size(
+                        pos2(cursor_x, strip_r.top()),
+                        Vec2::new(each_w, strip_h),
+                    );
+                    let resp = ui
+                        .interact(
+                            btn_r,
+                            ui.scope_id().with(("wa_contact_copy", &msg.id, phone)),
+                            Sense::click(),
+                        )
+                        .on_hover_cursor(CursorIcon::PointingHand);
+                    if resp.hovered() {
+                        ui.painter().rect_filled(btn_r, CornerRadius::same(7), hover_fill);
+                    }
+                    let g = ui.painter().layout_no_wrap(
+                        "Copy".to_string(),
+                        FontId::proportional(12.5),
+                        text_color,
+                    );
+                    ui.painter().galley(
+                        pos2(
+                            btn_r.center().x - g.size().x * 0.5,
+                            btn_r.center().y - g.size().y * 0.5,
+                        ),
+                        g,
+                        text_color,
+                    );
+                    if resp.clicked() {
+                        action = Some(ChatAction::CopyText {
+                            text: phone.clone(),
+                            toast: format!("Copied {phone}"),
+                        });
+                    }
+                }
+            }
+        });
+    };
+
+    ui.vertical(|ui| {
+        ui.set_width(card_w);
+        ui.spacing_mut().item_spacing.y = 8.0;
+        if msg.contacts.len() > 4 {
+            egui::ScrollArea::vertical()
+                .id_salt(("wa_contact_cards_scroll", &msg.id))
+                .max_height(240.0)
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    for (idx, c) in msg.contacts.iter().enumerate() {
+                        if idx > 0 {
+                            let (dr, _) = ui.allocate_exact_size(Vec2::new(card_w, 1.0), Sense::hover());
+                            ui.painter().line_segment(
+                                [pos2(dr.left(), dr.center().y), pos2(dr.right(), dr.center().y)],
+                                Stroke::new(1.0, divider_col),
+                            );
+                        }
+                        paint_single_card(ui, c);
+                    }
+                });
+        } else {
+            for (idx, c) in msg.contacts.iter().enumerate() {
+                if idx > 0 {
+                    let (dr, _) = ui.allocate_exact_size(Vec2::new(card_w, 1.0), Sense::hover());
+                    ui.painter().line_segment(
+                        [pos2(dr.left(), dr.center().y), pos2(dr.right(), dr.center().y)],
+                        Stroke::new(1.0, divider_col),
+                    );
+                }
+                paint_single_card(ui, c);
+            }
+        }
+    });
+
+    action
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -13413,6 +14008,7 @@ mod tests {
                 starred: false,
                 forwarding_score: 0,
                 poll: None,
+                contacts: Vec::new(),
             },
             None,
             false,
@@ -13437,6 +14033,7 @@ mod tests {
                 starred: false,
                 forwarding_score: 0,
                 poll: None,
+                contacts: Vec::new(),
             },
             None,
             false,
@@ -13569,6 +14166,7 @@ mod tests {
                 starred: false,
                 forwarding_score: 0,
                 poll: None,
+                contacts: Vec::new(),
             },
             None,
             false,
@@ -13681,6 +14279,7 @@ mod tests {
                 starred: false,
                 forwarding_score: 0,
                 poll: None,
+                contacts: Vec::new(),
             },
             None,
             false,
@@ -13726,6 +14325,7 @@ mod tests {
                 starred: false,
                 forwarding_score: 0,
                 poll: None,
+                contacts: Vec::new(),
             },
             None,
             false,
@@ -13836,6 +14436,7 @@ mod tests {
                 starred: false,
                 forwarding_score: 0,
                 poll: None,
+                contacts: Vec::new(),
             },
             None,
             false,
@@ -13937,6 +14538,7 @@ mod tests {
                 starred: false,
                 forwarding_score: 0,
                 poll: None,
+                contacts: Vec::new(),
             },
             None,
             false,
@@ -14143,6 +14745,7 @@ mod tests {
                 starred: false,
                 forwarding_score: 0,
                 poll: None,
+                contacts: Vec::new(),
             },
             None,
             false,
@@ -14188,6 +14791,7 @@ mod tests {
                 starred: false,
                 forwarding_score: 0,
                 poll: None,
+                contacts: Vec::new(),
             },
             None,
             false,
@@ -14233,6 +14837,7 @@ mod tests {
                 starred: false,
                 forwarding_score: 0,
                 poll: None,
+                contacts: Vec::new(),
             },
             None,
             false,
@@ -14264,6 +14869,7 @@ mod tests {
                     creator_jid: String::new(),
                     votes: HashMap::new(),
                 }),
+                contacts: Vec::new(),
             },
             None,
             false,
@@ -14321,6 +14927,7 @@ mod tests {
                     starred: false,
                     forwarding_score: 0,
                     poll: None,
+                    contacts: Vec::new(),
                 },
                 None,
                 false,
@@ -14643,6 +15250,7 @@ mod tests {
                     starred: false,
                     forwarding_score: 0,
                     poll: None,
+                    contacts: Vec::new(),
                 },
                 None,
                 false,
@@ -15157,6 +15765,7 @@ mod tests {
             starred: false,
             forwarding_score: 0,
             poll: None,
+            contacts: Vec::new(),
         };
         let photo_deleted = ChatMessage {
             id: "img_del".to_string(),
@@ -15198,6 +15807,7 @@ mod tests {
             starred: false,
             forwarding_score: 0,
             poll: None,
+            contacts: Vec::new(),
         };
         let long_text_msg = ChatMessage {
             id: "txt_orig".to_string(),
@@ -15219,6 +15829,7 @@ mod tests {
             starred: false,
             forwarding_score: 0,
             poll: None,
+            contacts: Vec::new(),
         };
         let reply_legacy_vid = ChatMessage {
             id: "rep_vid".to_string(),
@@ -15239,6 +15850,7 @@ mod tests {
             starred: false,
             forwarding_score: 0,
             poll: None,
+            contacts: Vec::new(),
         };
         let reply_clipped_txt = ChatMessage {
             id: "rep_txt".to_string(),
@@ -15259,6 +15871,7 @@ mod tests {
             starred: false,
             forwarding_score: 0,
             poll: None,
+            contacts: Vec::new(),
         };
         let reply_exact_id = ChatMessage {
             id: "rep_exact".to_string(),
@@ -15279,6 +15892,7 @@ mod tests {
             starred: false,
             forwarding_score: 0,
             poll: None,
+            contacts: Vec::new(),
         };
         let reply_deleted_photo = ChatMessage {
             id: "rep_photo_missing".to_string(),
@@ -15299,6 +15913,7 @@ mod tests {
             starred: false,
             forwarding_score: 0,
             poll: None,
+            contacts: Vec::new(),
         };
 
         let messages = vec![
@@ -15379,6 +15994,7 @@ mod tests {
                 starred: false,
                 forwarding_score: 0,
                 poll: None,
+                contacts: Vec::new(),
             },
             None,
             false,
@@ -15403,6 +16019,7 @@ mod tests {
                 starred: false,
                 forwarding_score: 0,
                 poll: None,
+                contacts: Vec::new(),
             },
             None,
             false,
@@ -15556,6 +16173,7 @@ mod tests {
                     starred: false,
                     forwarding_score: 0,
                     poll: None,
+                    contacts: Vec::new(),
                 },
                 None,
                 false,
@@ -15710,6 +16328,7 @@ mod tests {
                 starred: false,
                 forwarding_score: 0,
                 poll: None,
+                contacts: Vec::new(),
             },
             None,
             false,
@@ -16188,6 +16807,7 @@ mod tests {
             starred: false,
             forwarding_score: 0,
             poll: None,
+            contacts: Vec::new(),
         };
         cache.upsert_message(msg.clone(), None, false);
 
@@ -16314,6 +16934,7 @@ mod tests {
             starred: false,
             forwarding_score: 0,
             poll: None,
+            contacts: Vec::new(),
         };
         cache.upsert_message(msg_out.clone(), Some(peer), false);
 
@@ -16373,6 +16994,7 @@ mod tests {
             starred: false,
             forwarding_score: 0,
             poll: None,
+            contacts: Vec::new(),
         };
         state.message_info_modal = Some(msg_in);
         let mut out2 = egui::FullOutput::default();
@@ -16549,6 +17171,7 @@ mod tests {
                 starred: false,
                 forwarding_score: 0,
                 poll: None,
+                contacts: Vec::new(),
             },
             None,
             false,
@@ -16573,6 +17196,7 @@ mod tests {
                 starred: false,
                 forwarding_score: 0,
                 poll: None,
+                contacts: Vec::new(),
             },
             None,
             false,
@@ -16597,6 +17221,7 @@ mod tests {
                 starred: false,
                 forwarding_score: 0,
                 poll: None,
+                contacts: Vec::new(),
             },
             None,
             false,
@@ -16741,6 +17366,7 @@ mod tests {
             starred: false,
             forwarding_score: 0,
             poll: None,
+            contacts: Vec::new(),
         }
     }
 
@@ -17147,6 +17773,7 @@ mod tests {
                 starred: false,
                 forwarding_score: 0,
                 poll: None,
+                contacts: Vec::new(),
             },
             None,
             false,
@@ -17513,6 +18140,7 @@ mod tests {
                 starred: false,
                 forwarding_score: 0,
                 poll: None,
+                contacts: Vec::new(),
             }
         };
 
@@ -17808,6 +18436,7 @@ mod tests {
                 starred: false,
                 forwarding_score: 0,
                 poll: None,
+                contacts: Vec::new(),
             },
             Some(chat_jid),
             false,
@@ -17963,6 +18592,7 @@ mod tests {
                     starred: false,
                     forwarding_score: 0,
                     poll: None,
+                    contacts: Vec::new(),
                 },
                 None,
                 false,
@@ -18210,6 +18840,7 @@ mod tests {
                 starred: false,
                 forwarding_score: 0,
                 poll: None,
+                contacts: Vec::new(),
             },
             Some(chat_jid),
             false,
@@ -18450,6 +19081,7 @@ mod tests {
             starred: false,
             forwarding_score,
             poll: None,
+            contacts: Vec::new(),
         };
         cache.upsert_message(mk("m_plain", 100, false, "biasa", 0), None, false);
         cache.upsert_message(mk("m_fwd_once", 200, false, "terusan satu", 1), None, false);
@@ -18573,6 +19205,7 @@ mod tests {
             starred: false,
             forwarding_score: 0,
             poll: None,
+            contacts: Vec::new(),
         };
         assert!(!is_album_candidate(&ptv_msg));
         let card_sz = resolve_media_card_size(
@@ -18617,6 +19250,7 @@ mod tests {
             starred: false,
             forwarding_score: 0,
             poll: None,
+            contacts: Vec::new(),
         };
         let m2 = ChatMessage {
             id: "m2".to_string(),
@@ -18637,6 +19271,7 @@ mod tests {
             starred: false,
             forwarding_score: 0,
             poll: None,
+            contacts: Vec::new(),
         };
         let m3 = ChatMessage {
             id: "m3".to_string(),
@@ -18657,6 +19292,7 @@ mod tests {
             starred: false,
             forwarding_score: 0,
             poll: None,
+            contacts: Vec::new(),
         };
         let m4 = ChatMessage {
             id: "m4".to_string(),
@@ -18677,6 +19313,7 @@ mod tests {
             starred: false,
             forwarding_score: 0,
             poll: None,
+            contacts: Vec::new(),
         };
         for m in [m1, m2, m3, m4] {
             cache.upsert_message(m, Some(group_jid), false);
@@ -18878,6 +19515,7 @@ mod tests {
                 starred: false,
                 forwarding_score: 0,
                 poll: None,
+                contacts: Vec::new(),
             };
             cache.upsert_message(m, Some(jid), false);
         }
@@ -18936,6 +19574,7 @@ mod tests {
                 starred: false,
                 forwarding_score: 0,
                 poll: None,
+                contacts: Vec::new(),
             },
             Some(jid),
             true,
@@ -19029,6 +19668,7 @@ mod tests {
                     starred: false,
                     forwarding_score: 0,
                     poll: None,
+                    contacts: Vec::new(),
                 },
                 Some(jid),
                 false,
@@ -19076,6 +19716,7 @@ mod tests {
             starred: false,
             forwarding_score: 0,
             poll: None,
+            contacts: Vec::new(),
         };
 
         // Send #1 with temp ID
@@ -19151,6 +19792,7 @@ mod tests {
             starred: false,
             forwarding_score: 0,
             poll: None,
+            contacts: Vec::new(),
         };
         cache.upsert_message(vn_msg, Some(jid), false);
 
@@ -19614,6 +20256,7 @@ mod tests {
             starred: false,
             forwarding_score: 0,
             poll: None,
+            contacts: Vec::new(),
         };
         for (id, kind, fname, bytes) in [
             ("dl_img", MediaKind::Image, "foto.jpg", 100_000),
@@ -20054,6 +20697,7 @@ mod tests {
                 starred: false,
                 forwarding_score: 0,
                 poll: None,
+                contacts: Vec::new(),
             }]),
         );
         let mut avatars = AvatarCache::new(std::env::temp_dir());
@@ -20144,6 +20788,7 @@ mod tests {
                 starred: false,
                 forwarding_score: 0,
                 poll: None,
+                contacts: Vec::new(),
             }]),
         );
         let mut avatars = AvatarCache::new(std::env::temp_dir());
@@ -20314,6 +20959,7 @@ mod tests {
                 starred: false,
                 forwarding_score: 0,
                 poll: None,
+                contacts: Vec::new(),
             });
         }
         cache.messages.insert(group_jid.to_string(), std::sync::Arc::new(msgs));
@@ -20653,6 +21299,7 @@ mod tests {
                     starred: false,
                     forwarding_score: 0,
                     poll: None,
+                    contacts: Vec::new(),
                 },
                 None,
                 false,
@@ -20677,6 +21324,7 @@ mod tests {
                     starred: false,
                     forwarding_score: 0,
                     poll: None,
+                    contacts: Vec::new(),
                 },
                 None,
                 false,
@@ -21172,6 +21820,7 @@ mod tests {
                     starred: false,
                     forwarding_score: 0,
                     poll: None,
+                    contacts: Vec::new(),
                 },
                 Some(group_jid),
                 false,
@@ -21277,6 +21926,7 @@ mod tests {
                         starred: false,
                         forwarding_score: 0,
                         poll: None,
+                        contacts: Vec::new(),
                     },
                     Some(group_jid),
                     false,
@@ -21494,6 +22144,7 @@ mod tests {
                 starred: false,
                 forwarding_score: 0,
                 poll: None,
+                contacts: Vec::new(),
             })
             .collect();
         cache
@@ -21962,5 +22613,378 @@ mod tests {
         state.switch_composer_chat(Some("chat_c@s.whatsapp.net"), "chat_b@s.whatsapp.net");
         assert_eq!(state.pending_attachments, vec![(file_b, false)]);
         assert_eq!(state.draft, "lampiran b");
+    }
+
+    #[test]
+    fn contact_card_bubble_renders_and_message_button_opens_chat() {
+        let ctx = egui::Context::default();
+        let pal = WaPalette::light();
+        let mut cache = UiCache::default();
+        let chat_jid = "628111000222@s.whatsapp.net";
+        cache.upsert_chat(crate::model::ChatSummary {
+            jid: chat_jid.to_string(),
+            name: "Maya Chen".to_string(),
+            last_timestamp: 100,
+            ..Default::default()
+        });
+        let msg = ChatMessage {
+            id: "c_msg_1".to_string(),
+            chat_jid: chat_jid.to_string(),
+            sender_jid: chat_jid.to_string(),
+            sender_name: "Maya Chen".to_string(),
+            text: "[Contact] Daniel Park (+62 812-9999-8888)".to_string(),
+            timestamp: 100,
+            from_me: false,
+            media: None,
+            status: MessageStatus::Delivered,
+            quoted_preview: None,
+            quoted_msg_id: None,
+            reactions: Vec::new(),
+            receipts: Vec::new(),
+            edited: false,
+            deleted: false,
+            starred: false,
+            forwarding_score: 0,
+            poll: None,
+            contacts: vec![SharedContact {
+                display_name: "Daniel Park".to_string(),
+                phones: vec!["+62 812-9999-8888".to_string()],
+                wa_jid: Some("6281299998888@s.whatsapp.net".to_string()),
+                vcard: String::new(),
+            }],
+        };
+
+        let mut avatars = AvatarCache::new(std::env::temp_dir());
+        let mut state = ChatViewState::default();
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut run_bubble = |events: Vec<egui::Event>| -> (egui::FullOutput, ChatAction) {
+            let mut act = ChatAction::None;
+            let out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(620.0, 420.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let bubble_vis = crate::ui::bubble_style::resolve_bubble_visual(
+                        crate::prefs::BubbleStyle::Default,
+                        &pal,
+                        false,
+                    );
+                    if let Some(a) = render_bubble_inner(
+                        ui,
+                        &ctx,
+                        &pal,
+                        &cache,
+                        &msg,
+                        pal.text_primary,
+                        pal.text_muted,
+                        pal.text_muted,
+                        None,
+                        None,
+                        &mut state.jump_to_msg_id,
+                        &mut state.sticker_action_modal,
+                        &mut false,
+                        &mut false,
+                        &mut state.image_textures,
+                        &mut state.failed_images,
+                        &mut state.decoding_images,
+                        &mut state.media_dims,
+                        &state.decoded_tx,
+                        &mut state.auto_dl_attempted,
+                        &mut 0,
+                        &mut state.inline_video,
+                        &mut state.pending_inline_video,
+                        &mut state.inline_audio,
+                        &cmd_tx,
+                    ) {
+                        act = a;
+                    }
+                    let _ = (&mut avatars, bubble_vis);
+                },
+            );
+            (out, act)
+        };
+
+        let mut out_all = egui::FullOutput::default();
+        for _ in 0..3 {
+            let (out, _) = run_bubble(Vec::new());
+            out_all = out;
+        }
+        let mut texts = Vec::new();
+        for clipped in &out_all.shapes {
+            collect_text_rects(&clipped.shape, &mut texts);
+        }
+        assert!(texts.iter().any(|(t, _)| t == "Daniel Park"));
+        assert!(texts.iter().any(|(t, _)| t == "+62 812-9999-8888"));
+        assert!(!texts.iter().any(|(t, _)| t.starts_with("[Contact]")));
+
+        let msg_btn_pos = texts
+            .iter()
+            .find(|(t, _)| t == "Message")
+            .expect("Expected Message button on contact card")
+            .1
+            .center();
+        let _ = run_bubble(vec![
+            egui::Event::PointerMoved(msg_btn_pos),
+            egui::Event::PointerButton {
+                pos: msg_btn_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let (_, act) = run_bubble(vec![
+            egui::Event::PointerMoved(msg_btn_pos),
+            egui::Event::PointerButton {
+                pos: msg_btn_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        match act {
+            ChatAction::OpenContactChat { jid, display_name } => {
+                assert_eq!(jid, "6281299998888@s.whatsapp.net");
+                assert_eq!(display_name, "Daniel Park");
+            }
+            _ => panic!("Expected OpenContactChat action"),
+        }
+    }
+
+    #[test]
+    fn contact_picker_modal_discovers_lid_and_chat_candidates() {
+        let mut cache = UiCache::default();
+        cache
+            .lid_to_pn
+            .insert("100000000000021@lid".to_string(), "6281234567890@s.whatsapp.net".to_string());
+        cache
+            .contacts
+            .insert("100000000000021@lid".to_string(), "Rina".to_string());
+        cache
+            .contacts
+            .insert("6285511223344@s.whatsapp.net".to_string(), "Budi".to_string());
+        // Unsaved chat / push_name / group must NOT appear when matching New Chat contact list.
+        cache
+            .upsert_chat(crate::model::ChatSummary {
+                jid: "628110000998@s.whatsapp.net".to_string(),
+                name: "Unsaved Chat Stranger".to_string(),
+                is_group: false,
+                last_timestamp: 100,
+                ..Default::default()
+            });
+        cache
+            .push_names
+            .insert("6289988776655@s.whatsapp.net".to_string(), "PushNameOnly".to_string());
+        cache.upsert_chat(crate::model::ChatSummary {
+            jid: "120363000000000001@g.us".to_string(),
+            name: "Group Ignored".to_string(),
+            is_group: true,
+            last_timestamp: 100,
+            ..Default::default()
+        });
+
+        let all = collect_contact_picker_candidates(&cache, "");
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0], ("Budi".to_string(), "6285511223344".to_string()));
+        assert_eq!(all[1], ("Rina".to_string(), "6281234567890".to_string()));
+
+        let filtered = collect_contact_picker_candidates(&cache, "rina");
+        assert_eq!(filtered, vec![("Rina".to_string(), "6281234567890".to_string())]);
+        assert!(collect_contact_picker_candidates(&cache, "Stranger").is_empty());
+        assert!(collect_contact_picker_candidates(&cache, "PushNameOnly").is_empty());
+    }
+
+    #[test]
+    fn contact_bubble_stays_compact_and_failed_msg_shows_icon_only_resend() {
+        let ctx = egui::Context::default();
+        let pal = WaPalette::light();
+        let cache = UiCache::default();
+        let mut avatars = AvatarCache::new(std::env::temp_dir().join("cinder_test_resend_av"));
+        let mut state = ChatViewState::default();
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let contact_msg = ChatMessage {
+            id: "c_compact".to_string(),
+            chat_jid: "628120000001@s.whatsapp.net".to_string(),
+            sender_jid: String::new(),
+            sender_name: "You".to_string(),
+            text: "[Contact] SUPER LONG CONTACT DISPLAY NAME THAT SHOULD NOT STRETCH BUBBLE (+628120000999)".to_string(),
+            timestamp: 1_700_000_100,
+            from_me: true,
+            media: None,
+            status: MessageStatus::Sent,
+            quoted_preview: None,
+            quoted_msg_id: None,
+            reactions: Vec::new(),
+            receipts: Vec::new(),
+            edited: false,
+            deleted: false,
+            starred: false,
+            forwarding_score: 0,
+            poll: None,
+            contacts: vec![SharedContact {
+                display_name: "Sample Phone Card".to_string(),
+                phones: vec!["+628120000999".to_string()],
+                wa_jid: Some("628120000999@s.whatsapp.net".to_string()),
+                vcard: String::new(),
+            }],
+        };
+
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(620.0, 260.0))),
+                ..Default::default()
+            },
+            |ui| {
+                let est_w = estimate_outgoing_content_width(
+                    ui.painter(),
+                    &cache,
+                    &contact_msg,
+                    &state.image_textures,
+                    &mut state.media_dims,
+                    420.0,
+                );
+                assert!(
+                    est_w <= 242.0,
+                    "Contact bubble width {est_w} must not inflate to fallback text width"
+                );
+            },
+        );
+
+        let failed_msg = ChatMessage {
+            id: "msg_fail_1".to_string(),
+            chat_jid: "628120000001@s.whatsapp.net".to_string(),
+            sender_jid: String::new(),
+            sender_name: "You".to_string(),
+            text: "Hello retry".to_string(),
+            timestamp: 1_700_000_200,
+            from_me: true,
+            media: None,
+            status: MessageStatus::Failed("network error".to_string()),
+            quoted_preview: None,
+            quoted_msg_id: None,
+            reactions: Vec::new(),
+            receipts: Vec::new(),
+            edited: false,
+            deleted: false,
+            starred: false,
+            forwarding_score: 0,
+            poll: None,
+            contacts: Vec::new(),
+        };
+
+        let mut render_failed = |events: Vec<egui::Event>| -> (egui::FullOutput, ChatAction, Option<Rect>) {
+            let mut act = ChatAction::None;
+            let mut resend_rect = None;
+            let out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(620.0, 260.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut scrolled = None;
+                    let mut q_reply = None;
+                    let mut q_edit = None;
+                    let mut q_react = None;
+                    if let Some(a) = render_imessage_bubble(
+                        ui,
+                        &ctx,
+                        &pal,
+                        &cache,
+                        &mut avatars,
+                        &failed_msg,
+                        false,
+                        false,
+                        false,
+                        true,
+                        false,
+                        0.0,
+                        false,
+                        None,
+                        &mut scrolled,
+                        &mut state.image_textures,
+                        &mut state.failed_images,
+                        &mut state.decoding_images,
+                        &mut state.media_dims,
+                        &state.decoded_tx,
+                        &mut state.auto_dl_attempted,
+                        &mut 0,
+                        &mut q_reply,
+                        &mut q_edit,
+                        &mut state.forward_msg,
+                        &mut state.message_info_modal,
+                        &mut q_react,
+                        &mut state.sticker_action_modal,
+                        &mut state.jump_to_msg_id,
+                        &mut state.inline_video,
+                        &mut state.pending_inline_video,
+                        &mut state.inline_audio,
+                        &cmd_tx,
+                    ) {
+                        act = a;
+                    }
+                    let _ = ui;
+                },
+            );
+            for clipped in &out.shapes {
+                fn find_danger_circle(s: &egui::epaint::Shape, found: &mut Option<Rect>) {
+                    match s {
+                        egui::epaint::Shape::Vec(v) => {
+                            for x in v {
+                                find_danger_circle(x, found);
+                            }
+                        }
+                        egui::epaint::Shape::Circle(c) if (c.radius - 10.5).abs() < 0.25 => {
+                            *found = Some(Rect::from_center_size(c.center, Vec2::splat(22.0)));
+                        }
+                        _ => {}
+                    }
+                }
+                find_danger_circle(&clipped.shape, &mut resend_rect);
+            }
+            (out, act, resend_rect)
+        };
+
+        let (out0, _, resend_rect) = render_failed(Vec::new());
+        let mut texts = Vec::new();
+        for clipped in &out0.shapes {
+            collect_text_rects(&clipped.shape, &mut texts);
+        }
+        assert!(
+            !texts.iter().any(|(t, _)| t.eq_ignore_ascii_case("Resend")),
+            "Resend button must be icon-only without a text label"
+        );
+        let btn_center = resend_rect.expect("Expected icon-only resend circle").center();
+
+        let _ = render_failed(vec![
+            egui::Event::PointerMoved(btn_center),
+            egui::Event::PointerButton {
+                pos: btn_center,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let (_, act, _) = render_failed(vec![
+            egui::Event::PointerMoved(btn_center),
+            egui::Event::PointerButton {
+                pos: btn_center,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        match act {
+            ChatAction::ResendMessage { chat_jid, msg_id } => {
+                assert_eq!(chat_jid, "628120000001@s.whatsapp.net");
+                assert_eq!(msg_id, "msg_fail_1");
+            }
+            _ => panic!("Clicking resend icon must emit ChatAction::ResendMessage"),
+        }
     }
 }

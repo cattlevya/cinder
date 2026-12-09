@@ -7,7 +7,7 @@
 <p align="center">
   A native Windows desktop client for WhatsApp written in Rust with <code>egui</code> / <code>eframe</code> and <code>whatsapp-rust</code>.
   <br />
-  Renders directly via OpenGL into a single <code>25.05 MB</code> binary without Electron, Chromium, or WebView2.
+  Renders directly via OpenGL into a single <code>25.19 MB</code> binary without Electron, Chromium, or WebView2.
 </p>
 
 <p align="center">
@@ -25,7 +25,7 @@
 - Pair as a WhatsApp companion device via QR code or phone-number pairing code, syncing chats, contacts, groups, **Communities**, and **Status** updates automatically.
 - Synchronizes pinned chats (up to 3, matching WhatsApp mobile), archives, mutes, edits, deletes, reactions, read receipts, polls, and favorite stickers.
 - Keeps unsent text drafts, reply targets, edit targets, and pending file attachments isolated per chat room when switching conversations.
-- Supports WhatsApp text formatting, interactive `@mentions`, quoted replies with jump-to-message, message forwarding, starring, Message Info read/delivered lists, `wa.me` deep links, sidebar filters, and full in-chat search.
+- Supports WhatsApp text formatting, interactive `@mentions`, quoted replies with jump-to-message, contact card sending and receiving (synced with your saved contacts), message forwarding, starring, Message Info read/delivered lists, one-click icon **Resend** on failed messages, `wa.me` deep links, sidebar filters, and full in-chat search.
 - Renders toolbar and settings chrome with supersampled 4x4 SDF vector icons alongside Lanczos3-scaled Apple color emojis (bundled automatically by the Windows installer).
 
 ![Cinder light mode conversation with iOS emoji and pinned chats](docs/screenshots/chat-light.png)
@@ -59,7 +59,7 @@
 - Customize bubble styles, mascots, and standby idle intervals directly inside **Settings > Appearance**.
 - Apply custom chat wallpapers with `Smart`, `Fill`, `Fit`, or `Tile` scaling, focal-point positioning, and adjustable dimming.
 - Window layout adapts cleanly from fullscreen down to a `360x300` quarter-screen window, with adjustable UI zoom from `75%` to `150%`.
-- Runs as a single-instance desktop app with minimize/close-to-tray behavior, taskbar and tray unread count badges, themed native Windows toast notifications with click-to-chat routing, Quiet Hours, Start with Windows, and JSON settings export/import.
+- Runs as a single-instance desktop app with minimize/close-to-tray behavior, taskbar and tray unread count badges, bubble-themed native Windows toast notifications matching your active chat bubble style with click-to-chat routing, customizable iPhone-style and cute alert sounds (**Circles** default + 14 built-in presets or custom WAV/MP3/M4A/OGG audio), a **Test notification** preview button, Quiet Hours, Start with Windows, and JSON settings export/import.
 
 ![Cinder Appearance settings view showing mascot, idle screen, and bubble theme pickers](docs/screenshots/settings-appearance.png)
 
@@ -165,6 +165,11 @@ The Windows installer installs Cinder per user under `%LOCALAPPDATA%\Programs\Ci
 5. On first launch, open WhatsApp on your phone, go to **Settings > Linked Devices > Link a Device**, and scan the QR code shown in Cinder (or choose phone number pairing).
 
 Local data and portable mode: when `Cinder.exe` runs from a writable folder (such as an extracted folder), it keeps cache and session data in a sibling `data/` directory. When installed in a read-only system folder, it automatically stores user data under `%LOCALAPPDATA%\Cinder\data`.
+
+### Updating from an earlier version
+
+- **Installed via `Cinder-Setup.exe`:** Download the latest `Cinder-Setup.exe` from the [Cinder Releases page](https://github.com/cattlevya/cinder/releases) and run it directly over your existing installation. **Do not uninstall first.** The installer closes any running Cinder window automatically and replaces only the application binary and emoji font while keeping your linked WhatsApp session, chat cache, media, and settings intact (no QR re-scan needed).
+- **Portable mode:** Close Cinder cleanly from the system tray, overwrite only `Cinder.exe` with the newer release binary, and keep your existing `data/` folder untouched in the same directory.
 
 ## Building from source (Developers)
 
