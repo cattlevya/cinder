@@ -602,6 +602,8 @@ enum HdIcon {
     ChatBubble { filled: bool },
     Communities { filled: bool },
     Megaphone,
+    Minus,
+    ExternalOpen,
 }
 
 #[inline]
@@ -1365,6 +1367,19 @@ impl HdIcon {
                 let wave = sd_arc(p, (0.56, -0.08), 0.28, -0.58, 0.58) - hw * 0.92;
                 op_union(body, op_union(handle, wave))
             }
+            HdIcon::Minus => sd_segment(p, (-0.54, 0.0), (0.54, 0.0)) - hw * 1.15,
+            HdIcon::ExternalOpen => {
+                let s_left = sd_segment(p, (-0.56, -0.36), (-0.56, 0.56)) - hw;
+                let s_bot = sd_segment(p, (-0.56, 0.56), (0.36, 0.56)) - hw;
+                let s_right = sd_segment(p, (0.36, 0.56), (0.36, 0.14)) - hw;
+                let s_top = sd_segment(p, (-0.56, -0.36), (-0.14, -0.36)) - hw;
+                let shaft = sd_segment(p, (-0.06, 0.06), (0.58, -0.58)) - hw;
+                let head1 = sd_segment(p, (0.18, -0.58), (0.58, -0.58)) - hw;
+                let head2 = sd_segment(p, (0.58, -0.58), (0.58, -0.18)) - hw;
+                let box_d = op_union(op_union(s_left, s_bot), op_union(s_right, s_top));
+                let arrow_d = op_union(shaft, op_union(head1, head2));
+                op_union(box_d, arrow_d)
+            }
         }
     }
 }
@@ -1843,6 +1858,113 @@ pub fn paint_communities_icon(
 /// Paints a crisp WhatsApp iOS announcement megaphone icon centered at `center`.
 pub fn paint_megaphone_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
     paint_hd_icon(painter, center, size, color, HdIcon::Megaphone);
+}
+
+/// Paints a crisp HD minus icon centered at `center`.
+pub fn paint_minus_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    paint_hd_icon(painter, center, size, color, HdIcon::Minus);
+}
+
+/// Paints a crisp HD external-open icon centered at `center`.
+pub fn paint_external_open_icon(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    paint_hd_icon(painter, center, size, color, HdIcon::ExternalOpen);
+}
+
+/// Paints a WhatsApp-style folded-page document icon with a color-coded extension ribbon.
+pub fn paint_doc_file_icon(painter: &Painter, rect: Rect, ext: &str) {
+    let clean_ext = ext.trim().to_ascii_uppercase();
+    let badge_text = if clean_ext.is_empty() {
+        "DOC"
+    } else {
+        clean_ext.as_str()
+    };
+    let badge_col = match badge_text {
+        "PDF" => Color32::from_rgb(0xC6, 0x28, 0x28),
+        "DOC" | "DOCX" | "RTF" | "ODT" => Color32::from_rgb(0x15, 0x65, 0xC0),
+        "XLS" | "XLSX" | "CSV" | "TSV" | "ODS" => Color32::from_rgb(0x18, 0x80, 0x38),
+        "PPT" | "PPTX" | "ODP" => Color32::from_rgb(0xC4, 0x51, 0x00),
+        "ZIP" | "RAR" | "7Z" | "TAR" | "GZ" => Color32::from_rgb(0x5D, 0x40, 0x37),
+        _ => Color32::from_rgb(0x4A, 0x50, 0x58),
+    };
+
+    let sheet_w = (rect.width() * 0.84).max(20.0);
+    let sheet_h = (rect.height() * 0.94).max(24.0);
+    let sheet = Rect::from_center_size(
+        pos2(rect.center().x + 1.0, rect.center().y),
+        Vec2::new(sheet_w, sheet_h),
+    );
+    let fold = (sheet.width() * 0.28).clamp(6.0, 10.0);
+    let r = 3.0_f32;
+    let paper_fill = Color32::from_rgb(0xFA, 0xFB, 0xFC);
+    let paper_stroke = Color32::from_rgb(0xC5, 0xCC, 0xD3);
+    let fold_fill = Color32::from_rgb(0xDF, 0xE4, 0xE9);
+
+    let pts = vec![
+        pos2(sheet.left() + r, sheet.top()),
+        pos2(sheet.right() - fold, sheet.top()),
+        pos2(sheet.right(), sheet.top() + fold),
+        pos2(sheet.right(), sheet.bottom() - r),
+        pos2(sheet.right() - r, sheet.bottom()),
+        pos2(sheet.left() + r, sheet.bottom()),
+        pos2(sheet.left(), sheet.bottom() - r),
+        pos2(sheet.left(), sheet.top() + r),
+    ];
+    painter.add(egui::Shape::convex_polygon(
+        pts,
+        paper_fill,
+        Stroke::new(1.0, paper_stroke),
+    ));
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            pos2(sheet.right() - fold, sheet.top()),
+            pos2(sheet.right(), sheet.top() + fold),
+            pos2(sheet.right() - fold, sheet.top() + fold),
+        ],
+        fold_fill,
+        Stroke::new(0.8, paper_stroke),
+    ));
+
+    // Faint document lines on the upper paper area
+    let line_col = Color32::from_rgb(0xD0, 0xD6, 0xDC);
+    let line_y1 = sheet.top() + fold + 4.0;
+    let line_y2 = line_y1 + 4.0;
+    if line_y2 < sheet.bottom() - 16.0 {
+        painter.line_segment(
+            [
+                pos2(sheet.left() + 4.5, line_y1),
+                pos2(sheet.right() - fold - 3.0, line_y1),
+            ],
+            Stroke::new(1.2, line_col),
+        );
+        painter.line_segment(
+            [
+                pos2(sheet.left() + 4.5, line_y2),
+                pos2(sheet.right() - 4.5, line_y2),
+            ],
+            Stroke::new(1.2, line_col),
+        );
+    }
+
+    // Color-coded extension ribbon overlapping slightly on left side like WA Original
+    let band_h = (sheet_h * 0.36).clamp(11.0, 14.0);
+    let band_rect = Rect::from_min_max(
+        pos2(sheet.left() - 3.5, sheet.bottom() - band_h - 3.0),
+        pos2(sheet.right() - 1.5, sheet.bottom() - 3.0),
+    );
+    painter.rect_filled(band_rect, CornerRadius::same(3), badge_col);
+    let shown = if badge_text.len() > 4 {
+        &badge_text[..4]
+    } else {
+        badge_text
+    };
+    let font_sz = if shown.len() >= 4 { 7.4 } else { 8.4 };
+    paint_ink_centered_text(
+        painter,
+        band_rect.center(),
+        shown,
+        FontId::new(font_sz, egui::FontFamily::Proportional),
+        Color32::WHITE,
+    );
 }
 
 #[cfg(test)]

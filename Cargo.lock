@@ -897,13 +897,14 @@ dependencies = [
 
 [[package]]
 name = "cinder"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-channel",
  "chrono",
  "eframe",
  "egui",
+ "flate2",
  "harfrust",
  "image",
  "notify-rust",
@@ -911,6 +912,7 @@ dependencies = [
  "qrcode",
  "rcgen",
  "rfd",
+ "roxmltree",
  "serde",
  "serde_json",
  "sha2",
@@ -921,6 +923,7 @@ dependencies = [
  "tray-icon",
  "url",
  "whatsapp-rust",
+ "windows",
 ]
 
 [[package]]

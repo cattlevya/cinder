@@ -57,6 +57,10 @@ pub enum ProfileDrawerAction {
         msg_id: String,
         auto_open_video: bool,
     },
+    OpenDocumentPreview {
+        chat_jid: String,
+        msg_id: String,
+    },
     CopyPhoto {
         chat_jid: String,
         msg_id: String,
@@ -1467,6 +1471,24 @@ fn render_shared_file_cards(
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
+                    if att.kind == MediaKind::Document
+                        && (att.local_path.is_some() || att.can_download())
+                        && small_pill_button(
+                            ui,
+                            "Preview",
+                            pal.bg_elevated,
+                            pal.text_primary,
+                            Stroke::new(1.0, pal.border_interactive),
+                            10,
+                            Vec2::new(58.0, 22.0),
+                        )
+                        .clicked()
+                    {
+                        *action = ProfileDrawerAction::OpenDocumentPreview {
+                            chat_jid: m.chat_jid.clone(),
+                            msg_id: m.id.clone(),
+                        };
+                    }
                     if let Some(local) = &att.local_path {
                         let open_lbl = if att.kind == MediaKind::Audio {
                             "Play"
@@ -2390,6 +2412,7 @@ mod tests {
                     duration_secs: None,
                     video_note: false,
                     gif_playback: false,
+                    page_count: None,
                     downloading: false,
                 }),
                 status: crate::model::MessageStatus::Read,
@@ -2436,6 +2459,7 @@ mod tests {
                     duration_secs: None,
                     video_note: false,
                     gif_playback: false,
+                    page_count: None,
                     downloading: false,
                 }),
                 status: crate::model::MessageStatus::Read,

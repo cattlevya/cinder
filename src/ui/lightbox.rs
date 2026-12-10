@@ -1,16 +1,24 @@
 use crate::audio::InlineAudioPlayer;
 use crate::cache::UiCache;
+use crate::doc_preview::{
+    DocAlign, DocBlock, DocSheetPage, ParsedDocument, PdfPreviewHandle, PdfWorkerEvent,
+    SpreadsheetSheet, is_pdf_document, parse_document_bytes,
+};
 use crate::model::{
-    ChatMessage, MediaKind, UiCommand, decode_oriented_resized_image, format_date_separator,
-    format_media_duration, format_message_time,
+    ChatMessage, MediaKind, UiCommand, avatar_initials, decode_oriented_resized_image,
+    format_date_separator, format_media_duration, format_message_time,
 };
-use crate::ui::chat::{ChatAction, compute_cover_uv, format_file_size, open_file_in_os};
+use crate::ui::chat::{
+    ChatAction, compute_cover_uv, format_document_meta, format_file_size, open_file_in_os,
+};
 use crate::ui::icons::{
-    paint_chevron_left, paint_chevron_right, paint_close_icon, paint_download_icon,
-    paint_ink_centered_text, paint_pause_icon, paint_photo_icon, paint_play_icon,
-    paint_volume_icon, pill_button,
+    paint_chat_bubble_icon, paint_chevron_down, paint_chevron_left, paint_chevron_right,
+    paint_chevron_up, paint_close_icon, paint_doc_file_icon, paint_download_icon,
+    paint_external_open_icon, paint_forward_icon, paint_ink_centered_text, paint_minus_icon,
+    paint_pause_icon, paint_photo_icon, paint_play_icon, paint_plus_icon, paint_search_icon,
+    paint_star_icon, paint_volume_icon, pill_button, truncate_to_width,
 };
-use crate::ui::theme::WaPalette;
+use crate::ui::theme::{WaPalette, avatar_color};
 use crate::video::{VideoPlayerHandle, VideoPlayerSnapshot};
 use egui::{
     Align, Color32, ColorImage, CornerRadius, CursorIcon, FontId, Layout, Rect, RichText, Sense,
@@ -60,6 +68,43 @@ pub enum LightboxContent {
         temp_path: PathBuf,
         unlinked: bool,
     },
+    DocumentPreview {
+        chat_jid: String,
+        msg_id: String,
+    },
+}
+
+const DOC_PDF_TEX_CAP: usize = 12;
+
+#[derive(Default)]
+pub struct DocumentPreviewState {
+    pub doc_key: Option<(String, String)>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub raw_bytes: Option<Arc<Vec<u8>>>,
+    local_read_rx: Option<std::sync::mpsc::Receiver<(String, String, Result<Arc<Vec<u8>>, String>)>>,
+    pub pdf_worker: Option<PdfPreviewHandle>,
+    pub pdf_page_count: u32,
+    pub pdf_page_aspects: Vec<f32>,
+    pub pdf_textures: HashMap<u32, (u32, TextureHandle)>,
+    pdf_tex_lru: VecDeque<u32>,
+    pdf_in_flight: HashSet<(u32, u32)>,
+    pub parsed_doc: Option<ParsedDocument>,
+    parsed_rx: Option<std::sync::mpsc::Receiver<ParsedDocument>>,
+    pub embedded_textures: HashMap<String, TextureHandle>,
+    pub current_page: usize,
+    pub page_input: String,
+    pub pending_scroll_to_page: Option<usize>,
+    pub active_sheet: usize,
+    pub search_open: bool,
+    pub search_query: String,
+    pub search_focus_requested: bool,
+}
+
+impl DocumentPreviewState {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
 }
 
 pub struct LightboxState {
@@ -83,6 +128,7 @@ pub struct LightboxState {
     decode_workers: Arc<AtomicUsize>,
     pub video_player: Option<VideoPlayerHandle>,
     pub view_once_audio: Option<InlineAudioPlayer>,
+    pub doc_preview: DocumentPreviewState,
 }
 
 impl Default for LightboxState {
@@ -109,6 +155,7 @@ impl Default for LightboxState {
             decode_workers: Arc::new(AtomicUsize::new(0)),
             video_player: None,
             view_once_audio: None,
+            doc_preview: DocumentPreviewState::default(),
         }
     }
 }
@@ -171,6 +218,7 @@ impl LightboxState {
 
     pub fn close(&mut self) {
         self.cleanup_view_once();
+        self.doc_preview.reset();
         self.content = None;
         self.zoom = 1.0;
         self.display_zoom = 1.0;
@@ -183,6 +231,217 @@ impl LightboxState {
         self.decoding.clear();
     }
 
+    pub fn open_document_preview(&mut self, chat_jid: String, msg_id: String) {
+        self.cleanup_view_once();
+        self.doc_preview.reset();
+        self.doc_preview.doc_key = Some((chat_jid.clone(), msg_id.clone()));
+        self.doc_preview.loading = true;
+        self.doc_preview.current_page = 1;
+        self.doc_preview.page_input = "1".to_string();
+        self.content = Some(LightboxContent::DocumentPreview { chat_jid, msg_id });
+        self.zoom = 1.0;
+        self.display_zoom = 1.0;
+        self.pan = Vec2::ZERO;
+        self.opened_at = None;
+        self.prefetch_attempted.clear();
+    }
+
+    pub fn start_document_from_path(
+        &mut self,
+        ctx: &egui::Context,
+        chat_jid: String,
+        msg_id: String,
+        path: PathBuf,
+    ) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.doc_preview.local_read_rx = Some(rx);
+        self.doc_preview.loading = true;
+        let ctx_cb = ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name("cinder-doc-read".to_string())
+            .spawn(move || {
+                let res = std::fs::read(&path)
+                    .map(Arc::new)
+                    .map_err(|e| format!("Could not read local file: {e}"));
+                let _ = tx.send((chat_jid, msg_id, res));
+                ctx_cb.request_repaint();
+            });
+    }
+
+    pub fn start_document_bytes(
+        &mut self,
+        ctx: &egui::Context,
+        filename: &str,
+        mime_type: &str,
+        bytes: Arc<Vec<u8>>,
+    ) {
+        self.doc_preview.raw_bytes = Some(bytes.clone());
+        self.doc_preview.error = None;
+        self.doc_preview.current_page = 1;
+        self.doc_preview.page_input = "1".to_string();
+        self.doc_preview.active_sheet = 0;
+
+        if is_pdf_document(filename, mime_type, &bytes) {
+            self.doc_preview.loading = true;
+            self.doc_preview.parsed_doc = None;
+            self.doc_preview.parsed_rx = None;
+            self.doc_preview.pdf_textures.clear();
+            self.doc_preview.pdf_tex_lru.clear();
+            self.doc_preview.pdf_in_flight.clear();
+            self.doc_preview.pdf_worker = Some(PdfPreviewHandle::open(bytes, ctx.clone()));
+        } else {
+            self.doc_preview.pdf_worker = None;
+            self.doc_preview.loading = true;
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.doc_preview.parsed_rx = Some(rx);
+            let fname = filename.to_string();
+            let mime = mime_type.to_string();
+            let ctx_cb = ctx.clone();
+            let _ = std::thread::Builder::new()
+                .name("cinder-doc-parse".to_string())
+                .spawn(move || {
+                    let parsed = parse_document_bytes(&fname, &mime, &bytes);
+                    let _ = tx.send(parsed);
+                    ctx_cb.request_repaint();
+                });
+        }
+    }
+
+    pub fn on_document_preview_ready(
+        &mut self,
+        ctx: &egui::Context,
+        chat_jid: &str,
+        msg_id: &str,
+        filename: &str,
+        mime_type: &str,
+        result: Result<Arc<Vec<u8>>, String>,
+    ) {
+        let Some(LightboxContent::DocumentPreview {
+            chat_jid: open_chat,
+            msg_id: open_msg,
+        }) = &self.content
+        else {
+            return;
+        };
+        if open_chat != chat_jid || open_msg != msg_id {
+            return;
+        }
+        match result {
+            Ok(bytes) => self.start_document_bytes(ctx, filename, mime_type, bytes),
+            Err(err) => {
+                self.doc_preview.loading = false;
+                self.doc_preview.error = Some(err);
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    pub fn active_document_bytes(&self, chat_jid: &str, msg_id: &str) -> Option<Arc<Vec<u8>>> {
+        match &self.content {
+            Some(LightboxContent::DocumentPreview {
+                chat_jid: open_chat,
+                msg_id: open_msg,
+            }) if open_chat == chat_jid && open_msg == msg_id => {
+                self.doc_preview.raw_bytes.clone()
+            }
+            _ => None,
+        }
+    }
+
+    fn poll_document_preview(&mut self, ctx: &egui::Context, cache: &UiCache) {
+        let local_item = self
+            .doc_preview
+            .local_read_rx
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok());
+        if let Some((chat_jid, msg_id, res)) = local_item {
+            self.doc_preview.local_read_rx = None;
+            let (fname, mime) = cache
+                .messages
+                .get(&chat_jid)
+                .and_then(|list| list.iter().find(|m| m.id == msg_id))
+                .and_then(|m| m.media.as_ref())
+                .map(|a| (a.filename.clone(), a.mime_type.clone()))
+                .unwrap_or_default();
+            self.on_document_preview_ready(ctx, &chat_jid, &msg_id, &fname, &mime, res);
+        }
+
+        let parsed_item = self
+            .doc_preview
+            .parsed_rx
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok());
+        if let Some(mut parsed) = parsed_item {
+            self.doc_preview.parsed_rx = None;
+            self.doc_preview.loading = false;
+            self.doc_preview.embedded_textures.clear();
+            if let ParsedDocument::Pages {
+                ref mut embedded_images,
+                ..
+            } = parsed
+            {
+                for (key, img) in embedded_images.drain() {
+                    let handle = ctx.load_texture(
+                        format!("cinder_doc_img_{key}"),
+                        img,
+                        TextureOptions::LINEAR,
+                    );
+                    self.doc_preview.embedded_textures.insert(key, handle);
+                }
+            }
+            self.doc_preview.parsed_doc = Some(parsed);
+        }
+
+        if let Some(worker) = self.doc_preview.pdf_worker.as_ref() {
+            let mut events = Vec::new();
+            while let Ok(ev) = worker.evt_rx.try_recv() {
+                events.push(ev);
+            }
+            for ev in events {
+                match ev {
+                    PdfWorkerEvent::Loaded {
+                        page_count,
+                        page_aspects,
+                    } => {
+                        self.doc_preview.loading = false;
+                        self.doc_preview.pdf_page_count = page_count;
+                        self.doc_preview.pdf_page_aspects = page_aspects;
+                        self.doc_preview.current_page = 1;
+                        self.doc_preview.page_input = "1".to_string();
+                    }
+                    PdfWorkerEvent::PageRendered {
+                        page_index,
+                        width_px,
+                        image,
+                    } => {
+                        self.doc_preview.pdf_in_flight.remove(&(page_index, width_px));
+                        let handle = ctx.load_texture(
+                            format!("cinder_pdf_p{page_index}_w{width_px}"),
+                            image,
+                            TextureOptions::LINEAR,
+                        );
+                        self.doc_preview
+                            .pdf_textures
+                            .insert(page_index, (width_px, handle));
+                        self.doc_preview.pdf_tex_lru.retain(|&p| p != page_index);
+                        self.doc_preview.pdf_tex_lru.push_back(page_index);
+                        while self.doc_preview.pdf_textures.len() > DOC_PDF_TEX_CAP {
+                            if let Some(old) = self.doc_preview.pdf_tex_lru.pop_front() {
+                                self.doc_preview.pdf_textures.remove(&old);
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    PdfWorkerEvent::Error(err) => {
+                        self.doc_preview.loading = false;
+                        self.doc_preview.error = Some(err);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn open_view_once(
         &mut self,
         title: String,
@@ -190,6 +449,7 @@ impl LightboxState {
         temp_path: PathBuf,
     ) {
         self.cleanup_view_once();
+        self.doc_preview.reset();
         self.failed.remove(&temp_path);
         self.content = Some(LightboxContent::ViewOnce {
             title,
@@ -206,6 +466,7 @@ impl LightboxState {
 
     pub fn open_chat_media(&mut self, chat_jid: String, msg_id: String, auto_open_video: bool) {
         self.cleanup_view_once();
+        self.doc_preview.reset();
         self.content = Some(LightboxContent::ChatMedia {
             chat_jid,
             msg_id,
@@ -228,6 +489,7 @@ impl LightboxState {
         grid_mode: bool,
     ) {
         self.cleanup_view_once();
+        self.doc_preview.reset();
         self.content = Some(LightboxContent::ChatMedia {
             chat_jid,
             msg_id,
@@ -254,6 +516,7 @@ impl LightboxState {
         loading_full: bool,
     ) {
         self.cleanup_view_once();
+        self.doc_preview.reset();
         if let Some(ref fp) = full_path {
             self.failed.remove(fp);
         }
@@ -690,12 +953,13 @@ fn save_album_to_folder(items: Vec<(PathBuf, String)>) {
 
 pub fn render_lightbox(
     ctx: &egui::Context,
-    _pal: &WaPalette,
+    pal: &WaPalette,
     cache: &UiCache,
     state: &mut LightboxState,
     cmd_tx: &UnboundedSender<UiCommand>,
 ) -> Option<ChatAction> {
     state.poll_decoded(ctx);
+    state.poll_document_preview(ctx, cache);
     let current = state.content.clone()?;
 
     let mut action = None;
@@ -722,8 +986,14 @@ pub fn render_lightbox(
         });
 
     if esc_pressed {
-        state.close();
-        return None;
+        if matches!(current, LightboxContent::DocumentPreview { .. }) && state.doc_preview.search_open
+        {
+            state.doc_preview.search_open = false;
+            state.doc_preview.search_query.clear();
+        } else {
+            state.close();
+            return None;
+        }
     }
 
     let (now, dt) = ctx.input(|i| (i.time, i.stable_dt.min(0.05)));
@@ -2699,6 +2969,22 @@ pub fn render_lightbox(
                         );
                     }
                 }
+                LightboxContent::DocumentPreview { chat_jid, msg_id } => {
+                    render_document_preview_lightbox(
+                        ui,
+                        ctx,
+                        pal,
+                        cache,
+                        state,
+                        cmd_tx,
+                        screen,
+                        smooth_zoom,
+                        &chat_jid,
+                        &msg_id,
+                        &mut should_close,
+                        &mut action,
+                    );
+                }
             }
         });
 
@@ -2706,6 +2992,1570 @@ pub fn render_lightbox(
         state.close();
     }
     action
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_document_preview_lightbox(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    pal: &WaPalette,
+    cache: &UiCache,
+    state: &mut LightboxState,
+    cmd_tx: &UnboundedSender<UiCommand>,
+    screen: Rect,
+    smooth_zoom: f32,
+    chat_jid: &str,
+    msg_id: &str,
+    should_close: &mut bool,
+    action: &mut Option<ChatAction>,
+) {
+    let msg_opt = cache
+        .messages
+        .get(chat_jid)
+        .and_then(|list| list.iter().find(|m| m.id == msg_id))
+        .cloned();
+    let Some(msg) = msg_opt else {
+        *should_close = true;
+        return;
+    };
+    let Some(media) = msg.media.as_ref() else {
+        *should_close = true;
+        return;
+    };
+
+    let is_dark = pal.bg_surface.r() < 128;
+    let hdr_bg = if is_dark {
+        Color32::from_rgb(0x1F, 0x24, 0x2A)
+    } else {
+        Color32::WHITE
+    };
+    let canvas_bg = if is_dark {
+        Color32::from_rgb(0x12, 0x15, 0x19)
+    } else {
+        Color32::from_rgb(0xEA, 0xEC, 0xEF)
+    };
+    let hdr_border = if is_dark {
+        Color32::from_rgb(0x2E, 0x35, 0x3E)
+    } else {
+        Color32::from_rgb(0xDD, 0xE2, 0xE7)
+    };
+    let hdr_fg = if is_dark {
+        Color32::from_rgb(0xF0, 0xF2, 0xF5)
+    } else {
+        Color32::from_rgb(0x11, 0x1B, 0x21)
+    };
+    let hdr_muted = if is_dark {
+        Color32::from_rgb(0xA3, 0xB1, 0xBB)
+    } else {
+        Color32::from_rgb(0x54, 0x65, 0x6F)
+    };
+    let pill_surface = if is_dark {
+        Color32::from_rgb(0x25, 0x2B, 0x33)
+    } else {
+        Color32::WHITE
+    };
+    let pill_stroke = if is_dark {
+        Color32::from_rgb(0x3F, 0x48, 0x54)
+    } else {
+        Color32::from_rgb(0xD1, 0xD7, 0xDB)
+    };
+    let btn_hover = if is_dark {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 24)
+    } else {
+        Color32::from_rgba_unmultiplied(0, 0, 0, 14)
+    };
+
+    ui.painter().rect_filled(screen, CornerRadius::ZERO, canvas_bg);
+
+    let wants_kbd = ctx.egui_wants_keyboard_input();
+    let (
+        ctrl_f,
+        key_plus,
+        key_minus,
+        key_zero,
+        key_prev_page,
+        key_next_page,
+        scroll_zoom_delta,
+    ) = ctx.input(|i| {
+        let cz = if i.modifiers.ctrl && i.smooth_scroll_delta.y.abs() > 0.5 {
+            i.smooth_scroll_delta.y
+        } else {
+            0.0
+        };
+        (
+            i.modifiers.ctrl && i.key_pressed(egui::Key::F),
+            !wants_kbd && (i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals)),
+            !wants_kbd && i.key_pressed(egui::Key::Minus),
+            !wants_kbd && i.key_pressed(egui::Key::Num0),
+            !wants_kbd && (i.key_pressed(egui::Key::PageUp) || i.key_pressed(egui::Key::ArrowLeft)),
+            !wants_kbd
+                && (i.key_pressed(egui::Key::PageDown) || i.key_pressed(egui::Key::ArrowRight)),
+            cz,
+        )
+    });
+
+    if ctrl_f {
+        state.doc_preview.search_open = !state.doc_preview.search_open;
+        if state.doc_preview.search_open {
+            state.doc_preview.search_focus_requested = true;
+        } else {
+            state.doc_preview.search_query.clear();
+        }
+    }
+    if key_plus || scroll_zoom_delta > 0.0 {
+        state.zoom = (state.zoom + 0.25).clamp(0.5, 3.0);
+    } else if key_minus || scroll_zoom_delta < 0.0 {
+        state.zoom = (state.zoom - 0.25).clamp(0.5, 3.0);
+    } else if key_zero {
+        state.zoom = 1.0;
+    }
+
+    // Header Bar (56px, matching WA Desktop document previewer)
+    let hdr_h = 56.0;
+    let hdr_rect = Rect::from_min_size(screen.min, Vec2::new(screen.width(), hdr_h));
+    ui.painter().rect_filled(hdr_rect, CornerRadius::ZERO, hdr_bg);
+    ui.painter().line_segment(
+        [hdr_rect.left_bottom(), hdr_rect.right_bottom()],
+        Stroke::new(1.0, hdr_border),
+    );
+
+    let sender_label = if msg.from_me {
+        "You".to_string()
+    } else {
+        cache.resolve_sender_name(&msg.sender_jid, &msg.sender_name)
+    };
+    let doc_name = if media.filename.trim().is_empty() {
+        "Document".to_string()
+    } else {
+        media.filename.clone()
+    };
+    let title_line = format!("{sender_label} · {doc_name}");
+    let time_sub = format!(
+        "{} at {}",
+        format_date_separator(msg.timestamp),
+        format_message_time(msg.timestamp)
+    );
+    let size_txt = format_file_size(media.file_length);
+    let ext_badge = Path::new(&doc_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty() && s.len() <= 5)
+        .unwrap_or_else(|| "DOC".to_string());
+    let fmt_badge = match state.doc_preview.parsed_doc.as_ref() {
+        Some(ParsedDocument::Pages { format_label, .. })
+        | Some(ParsedDocument::Spreadsheet { format_label, .. })
+        | Some(ParsedDocument::Image { format_label, .. })
+        | Some(ParsedDocument::ArchiveList { format_label, .. })
+        | Some(ParsedDocument::Unsupported { format_label, .. }) => format_label.clone(),
+        None if state.doc_preview.pdf_worker.is_some() => "PDF".to_string(),
+        None => ext_badge,
+    };
+    let doc_meta = format_document_meta(media, &fmt_badge, &size_txt);
+    let subtitle_line = format!("{time_sub} · {doc_meta}");
+
+    let mut hdr_ui = ui.new_child(UiBuilder::new().max_rect(hdr_rect.shrink2(Vec2::new(14.0, 8.0))));
+    let narrow = screen.width() < 640.0;
+    let actions_w = if narrow { 220.0 } else { 310.0 };
+    let left_max_w = (hdr_rect.width() - actions_w - 36.0).max(80.0);
+
+    hdr_ui.horizontal_centered(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        let (av_rect, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
+        let av_key = if msg.from_me {
+            "me"
+        } else if msg.sender_jid.is_empty() {
+            &sender_label
+        } else {
+            &msg.sender_jid
+        };
+        ui.painter()
+            .circle_filled(av_rect.center(), 17.0, avatar_color(av_key));
+        paint_ink_centered_text(
+            ui.painter(),
+            av_rect.center(),
+            &avatar_initials(&sender_label),
+            FontId::proportional(13.0),
+            Color32::WHITE,
+        );
+
+        ui.vertical(|ui| {
+            ui.set_max_width(left_max_w);
+            ui.spacing_mut().item_spacing.y = 1.0;
+            let t_resp = ui.add(
+                egui::Label::new(
+                    RichText::new(&title_line)
+                        .strong()
+                        .size(13.5)
+                        .color(hdr_fg),
+                )
+                .truncate(),
+            );
+            if title_line.len() > 42 {
+                t_resp.on_hover_text(&title_line);
+            }
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&subtitle_line)
+                        .size(11.5)
+                        .color(hdr_muted),
+                )
+                .truncate(),
+            );
+        });
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = if narrow { 4.0 } else { 6.0 };
+
+            if doc_hdr_icon_btn(ui, "Close (Esc)", btn_hover, |p, c| {
+                paint_close_icon(p, c, 14.0, hdr_fg);
+            })
+            .clicked()
+            {
+                *should_close = true;
+            }
+
+            if doc_hdr_icon_btn(ui, "Open with external app", btn_hover, |p, c| {
+                paint_external_open_icon(p, c, 15.0, hdr_fg);
+            })
+            .clicked()
+            {
+                *action = Some(ChatAction::OpenDocumentExternal {
+                    chat_jid: chat_jid.to_string(),
+                    msg_id: msg_id.to_string(),
+                });
+            }
+
+            if doc_hdr_icon_btn(ui, "Save to Downloads folder", btn_hover, |p, c| {
+                paint_download_icon(p, c, 16.0, hdr_fg);
+            })
+            .clicked()
+            {
+                *action = Some(ChatAction::SaveDocumentPreview {
+                    chat_jid: chat_jid.to_string(),
+                    msg_id: msg_id.to_string(),
+                });
+            }
+
+            if doc_hdr_icon_btn(ui, "Forward document", btn_hover, |p, c| {
+                paint_forward_icon(p, c, 16.0, hdr_fg, false);
+            })
+            .clicked()
+            {
+                *action = Some(ChatAction::OpenForwardModal(msg.clone()));
+                *should_close = true;
+            }
+
+            let star_tip = if msg.starred {
+                "Unstar message"
+            } else {
+                "Star message"
+            };
+            let star_col = if msg.starred {
+                Color32::from_rgb(0xE8, 0xA8, 0x1A)
+            } else {
+                hdr_fg
+            };
+            if doc_hdr_icon_btn(ui, star_tip, btn_hover, |p, c| {
+                paint_star_icon(p, c, 16.0, star_col, msg.starred);
+            })
+            .clicked()
+            {
+                *action = Some(ChatAction::ToggleStar {
+                    chat_jid: msg.chat_jid.clone(),
+                    msg_id: msg.id.clone(),
+                    sender_jid: msg.sender_jid.clone(),
+                    from_me: msg.from_me,
+                });
+            }
+
+            if doc_hdr_icon_btn(ui, "Go to message in chat", btn_hover, |p, c| {
+                paint_chat_bubble_icon(p, c, 16.0, hdr_fg, false);
+            })
+            .clicked()
+            {
+                *action = Some(ChatAction::JumpToMessage {
+                    chat_jid: chat_jid.to_string(),
+                    msg_id: msg_id.to_string(),
+                });
+                *should_close = true;
+            }
+
+            if state.doc_preview.parsed_doc.is_some()
+                && doc_hdr_icon_btn(ui, "Find in document (Ctrl+F)", btn_hover, |p, c| {
+                    paint_search_icon(p, c, 16.0, hdr_fg);
+                })
+                .clicked()
+            {
+                state.doc_preview.search_open = !state.doc_preview.search_open;
+                if state.doc_preview.search_open {
+                    state.doc_preview.search_focus_requested = true;
+                } else {
+                    state.doc_preview.search_query.clear();
+                }
+            }
+        });
+    });
+
+    // Optional inline search bar under header
+    let mut stage_top = hdr_rect.bottom();
+    if state.doc_preview.search_open {
+        let sbar_h = 40.0;
+        let sbar_rect = Rect::from_min_size(
+            pos2(screen.left(), stage_top),
+            Vec2::new(screen.width(), sbar_h),
+        );
+        ui.painter().rect_filled(sbar_rect, CornerRadius::ZERO, hdr_bg);
+        ui.painter().line_segment(
+            [sbar_rect.left_bottom(), sbar_rect.right_bottom()],
+            Stroke::new(1.0, hdr_border),
+        );
+        let mut s_ui = ui.new_child(UiBuilder::new().max_rect(sbar_rect.shrink2(Vec2::new(16.0, 6.0))));
+        s_ui.horizontal_centered(|ui| {
+            ui.label(RichText::new("Find:").size(12.5).color(hdr_muted));
+            let edit = ui.add(
+                egui::TextEdit::singleline(&mut state.doc_preview.search_query)
+                    .hint_text("Search text in document...")
+                    .desired_width((sbar_rect.width() - 160.0).clamp(140.0, 320.0)),
+            );
+            if state.doc_preview.search_focus_requested {
+                edit.request_focus();
+                state.doc_preview.search_focus_requested = false;
+            }
+            if !state.doc_preview.search_query.is_empty()
+                && ui.button("Clear").clicked()
+            {
+                state.doc_preview.search_query.clear();
+            }
+            if ui.button("Done").clicked() {
+                state.doc_preview.search_open = false;
+                state.doc_preview.search_query.clear();
+            }
+        });
+        stage_top += sbar_h;
+    }
+
+    let stage_rect = Rect::from_min_max(pos2(screen.left(), stage_top), screen.max);
+    let mut total_pages: usize = 0;
+
+    if let Some(err) = state.doc_preview.error.clone() {
+        render_doc_status_card(
+            ui,
+            stage_rect,
+            media,
+            &err,
+            true,
+            chat_jid,
+            msg_id,
+            &msg,
+            cmd_tx,
+            action,
+            false,
+        );
+        return;
+    }
+
+    if state.doc_preview.loading {
+        render_doc_loading_card(ui, ctx, stage_rect, state, media, &size_txt);
+        return;
+    }
+
+    if state.doc_preview.pdf_worker.is_some() && state.doc_preview.pdf_page_count > 0 {
+        total_pages = state.doc_preview.pdf_page_count as usize;
+        handle_doc_page_shortcuts(state, total_pages, key_prev_page, key_next_page);
+        render_pdf_pages_canvas(ui, ctx, stage_rect, state, smooth_zoom);
+    } else if let Some(parsed) = state.doc_preview.parsed_doc.clone() {
+        match parsed {
+            ParsedDocument::Pages {
+                format_label: _,
+                pages,
+                embedded_images: _,
+                notice,
+            } => {
+                total_pages = pages.len().max(1);
+                handle_doc_page_shortcuts(state, total_pages, key_prev_page, key_next_page);
+                render_parsed_pages_canvas(
+                    ui,
+                    stage_rect,
+                    state,
+                    &pages,
+                    notice.as_deref(),
+                    smooth_zoom,
+                );
+            }
+            ParsedDocument::Spreadsheet {
+                format_label: _,
+                sheets,
+            } => {
+                render_parsed_spreadsheet_canvas(ui, stage_rect, state, &sheets, smooth_zoom);
+            }
+            ParsedDocument::Image {
+                format_label: _,
+                image,
+            } => {
+                let tex = state
+                    .doc_preview
+                    .embedded_textures
+                    .entry("__doc_single_img__".to_string())
+                    .or_insert_with(|| {
+                        ctx.load_texture("cinder_doc_img_single", image, TextureOptions::LINEAR)
+                    })
+                    .clone();
+                let mut child = ui.new_child(UiBuilder::new().max_rect(stage_rect));
+                child.set_clip_rect(stage_rect);
+                egui::ScrollArea::both()
+                    .id_salt(("doc_img_scroll", msg_id))
+                    .show(&mut child, |ui| {
+                        let base = fit_image_size(
+                            tex.resolution_vec2(),
+                            (stage_rect.size() - Vec2::splat(48.0)).max(Vec2::splat(160.0)),
+                        );
+                        let sz = base * smooth_zoom;
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(18.0);
+                            ui.image((tex.id(), sz));
+                            ui.add_space(18.0);
+                        });
+                    });
+            }
+            ParsedDocument::ArchiveList {
+                format_label,
+                entries,
+            } => {
+                render_archive_list_canvas(ui, stage_rect, &format_label, &entries, smooth_zoom);
+            }
+            ParsedDocument::Unsupported {
+                format_label: _,
+                reason,
+            } => {
+                render_doc_status_card(
+                    ui,
+                    stage_rect,
+                    media,
+                    &reason,
+                    false,
+                    chat_jid,
+                    msg_id,
+                    &msg,
+                    cmd_tx,
+                    action,
+                    true,
+                );
+                return;
+            }
+        }
+    }
+
+    // Bottom-right floating vertical page/zoom pill (matching WA Desktop screenshot)
+    render_doc_floating_pill(
+        ui,
+        stage_rect,
+        state,
+        total_pages,
+        pill_surface,
+        pill_stroke,
+        hdr_fg,
+        hdr_muted,
+        btn_hover,
+    );
+}
+
+fn handle_doc_page_shortcuts(
+    state: &mut LightboxState,
+    total_pages: usize,
+    prev_page: bool,
+    next_page: bool,
+) {
+    if total_pages <= 1 {
+        return;
+    }
+    if prev_page && state.doc_preview.current_page > 1 {
+        let target = state.doc_preview.current_page - 1;
+        state.doc_preview.current_page = target;
+        state.doc_preview.page_input = target.to_string();
+        state.doc_preview.pending_scroll_to_page = Some(target);
+    } else if next_page && state.doc_preview.current_page < total_pages {
+        let target = state.doc_preview.current_page + 1;
+        state.doc_preview.current_page = target;
+        state.doc_preview.page_input = target.to_string();
+        state.doc_preview.pending_scroll_to_page = Some(target);
+    }
+}
+
+fn doc_hdr_icon_btn(
+    ui: &mut egui::Ui,
+    tooltip: &str,
+    hover_bg: Color32,
+    paint_icon: impl FnOnce(&egui::Painter, egui::Pos2),
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
+    let resp = resp
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(tooltip);
+    if resp.hovered() {
+        ui.painter().circle_filled(rect.center(), 16.0, hover_bg);
+    }
+    paint_icon(ui.painter(), rect.center());
+    resp
+}
+
+fn render_doc_loading_card(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    stage_rect: Rect,
+    state: &mut LightboxState,
+    media: &crate::model::MediaAttachment,
+    size_txt: &str,
+) {
+    let card_sz = Vec2::new(
+        (stage_rect.width() - 64.0).clamp(260.0, 380.0),
+        if media.thumbnail_path.is_some() { 320.0 } else { 200.0 },
+    );
+    let card_rect = Rect::from_center_size(stage_rect.center(), card_sz);
+    ui.painter()
+        .rect_filled(card_rect, CornerRadius::same(10), Color32::WHITE);
+    ui.painter().rect_stroke(
+        card_rect,
+        CornerRadius::same(10),
+        Stroke::new(1.0, Color32::from_rgb(0xD5, 0xDA, 0xE0)),
+        egui::StrokeKind::Inside,
+    );
+    let mut c_ui = ui.new_child(UiBuilder::new().max_rect(card_rect.shrink(18.0)));
+    c_ui.vertical_centered(|ui| {
+        ui.add_space(6.0);
+        if let Some(thumb) = &media.thumbnail_path {
+            state.load_thumb_texture(ctx, thumb);
+        }
+        if let Some(thumb) = &media.thumbnail_path
+            && let Some(tex) = state.thumb_textures.get(thumb).cloned()
+        {
+            let max_t = Vec2::new(card_sz.x - 48.0, 148.0);
+            let t_sz = fit_image_size(tex.resolution_vec2(), max_t);
+            ui.image((tex.id(), t_sz));
+            ui.add_space(10.0);
+        } else {
+            let (icon_r, _) = ui.allocate_exact_size(Vec2::new(40.0, 48.0), Sense::hover());
+            let ext = Path::new(&media.filename)
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("DOC");
+            paint_doc_file_icon(ui.painter(), icon_r, ext);
+            ui.add_space(10.0);
+        }
+        ui.spinner();
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("Loading document preview...")
+                .strong()
+                .size(13.0)
+                .color(Color32::from_rgb(0x11, 0x1B, 0x21)),
+        );
+        if !size_txt.is_empty() {
+            ui.label(
+                RichText::new(size_txt)
+                    .size(11.5)
+                    .color(Color32::from_rgb(0x54, 0x65, 0x6F)),
+            );
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_doc_status_card(
+    ui: &mut egui::Ui,
+    stage_rect: Rect,
+    media: &crate::model::MediaAttachment,
+    message: &str,
+    can_retry: bool,
+    chat_jid: &str,
+    msg_id: &str,
+    msg: &ChatMessage,
+    cmd_tx: &UnboundedSender<UiCommand>,
+    action: &mut Option<ChatAction>,
+    is_info_notice: bool,
+) {
+    let card_w = (stage_rect.width() - 64.0).clamp(280.0, 420.0);
+    let card_rect = Rect::from_center_size(stage_rect.center(), Vec2::new(card_w, 220.0));
+    ui.painter()
+        .rect_filled(card_rect, CornerRadius::same(10), Color32::WHITE);
+    ui.painter().rect_stroke(
+        card_rect,
+        CornerRadius::same(10),
+        Stroke::new(1.0, Color32::from_rgb(0xD5, 0xDA, 0xE0)),
+        egui::StrokeKind::Inside,
+    );
+    let mut c_ui = ui.new_child(UiBuilder::new().max_rect(card_rect.shrink(20.0)));
+    c_ui.vertical_centered(|ui| {
+        ui.add_space(6.0);
+        let (icon_r, _) = ui.allocate_exact_size(Vec2::new(40.0, 48.0), Sense::hover());
+        let ext = Path::new(&media.filename)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("DOC");
+        paint_doc_file_icon(ui.painter(), icon_r, ext);
+        ui.add_space(10.0);
+        ui.label(
+            RichText::new(&media.filename)
+                .strong()
+                .size(13.5)
+                .color(Color32::from_rgb(0x11, 0x1B, 0x21)),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(message)
+                .size(12.0)
+                .color(if is_info_notice {
+                    Color32::from_rgb(0x54, 0x65, 0x6F)
+                } else {
+                    Color32::from_rgb(0xB4, 0x23, 0x18)
+                }),
+        );
+        ui.add_space(14.0);
+        ui.horizontal(|ui| {
+            let btn_bg = Color32::from_rgb(0xF3, 0xF5, 0xF7);
+            let btn_fg = Color32::from_rgb(0x11, 0x1B, 0x21);
+            let btn_stroke = Stroke::new(1.0, Color32::from_rgb(0xC5, 0xCC, 0xD3));
+            if can_retry
+                && media.can_download()
+                && pill_button(
+                    ui,
+                    "Retry",
+                    Color32::from_rgb(0x00, 0x66, 0xD6),
+                    Color32::WHITE,
+                    Stroke::NONE,
+                    8,
+                    Vec2::new(72.0, 28.0),
+                    true,
+                )
+                .clicked()
+            {
+                let _ = cmd_tx.send(UiCommand::FetchDocumentPreview {
+                    chat_jid: chat_jid.to_string(),
+                    msg_id: msg_id.to_string(),
+                    sender_jid: msg.sender_jid.clone(),
+                    from_me: msg.from_me,
+                    media: media.clone(),
+                });
+            }
+            if pill_button(
+                ui,
+                "Save File",
+                btn_bg,
+                btn_fg,
+                btn_stroke,
+                8,
+                Vec2::new(84.0, 28.0),
+                true,
+            )
+            .clicked()
+            {
+                *action = Some(ChatAction::SaveDocumentPreview {
+                    chat_jid: chat_jid.to_string(),
+                    msg_id: msg_id.to_string(),
+                });
+            }
+            if pill_button(
+                ui,
+                "Open External",
+                btn_bg,
+                btn_fg,
+                btn_stroke,
+                8,
+                Vec2::new(106.0, 28.0),
+                true,
+            )
+            .clicked()
+            {
+                *action = Some(ChatAction::OpenDocumentExternal {
+                    chat_jid: chat_jid.to_string(),
+                    msg_id: msg_id.to_string(),
+                });
+            }
+        });
+    });
+}
+
+fn render_pdf_pages_canvas(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    stage_rect: Rect,
+    state: &mut LightboxState,
+    smooth_zoom: f32,
+) {
+    let ppp = ctx.pixels_per_point();
+    let base_w = (stage_rect.width() - 96.0).clamp(320.0, 820.0);
+    let page_w = (base_w * smooth_zoom).round();
+    let target_px = (((page_w * ppp) / 160.0).ceil() as u32 * 160).clamp(480, 2560);
+    let page_count = state.doc_preview.pdf_page_count as usize;
+    let aspects = state.doc_preview.pdf_page_aspects.clone();
+    let scroll_target = state.doc_preview.pending_scroll_to_page.take();
+
+    let mut child = ui.new_child(UiBuilder::new().max_rect(stage_rect));
+    child.set_clip_rect(stage_rect);
+    let viewport_mid_y = stage_rect.center().y;
+    let mut closest_page = state.doc_preview.current_page;
+    let mut best_dist = f32::MAX;
+    let mut visible_pages = Vec::new();
+
+    egui::ScrollArea::both()
+        .id_salt("doc_pdf_scroll")
+        .auto_shrink([false, false])
+        .show(&mut child, |ui| {
+            let content_w = (page_w + 64.0).max(stage_rect.width());
+            ui.set_min_width(content_w);
+            ui.vertical_centered(|ui| {
+                ui.spacing_mut().item_spacing.y = 18.0;
+                ui.add_space(18.0);
+                for idx in 0..page_count {
+                    let page_num = idx + 1;
+                    let aspect = aspects.get(idx).copied().unwrap_or(1.4142);
+                    let page_h = (page_w * aspect).round();
+                    let (page_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(page_w, page_h), Sense::hover());
+
+                    if scroll_target == Some(page_num) {
+                        ui.scroll_to_rect(page_rect.expand(12.0), Some(Align::TOP));
+                    }
+
+                    let dist = (page_rect.center().y - viewport_mid_y).abs();
+                    if dist < best_dist {
+                        best_dist = dist;
+                        closest_page = page_num;
+                    }
+
+                    if stage_rect.intersects(page_rect.expand(page_h * 0.6)) {
+                        visible_pages.push(idx as u32);
+                    }
+
+                    let shadow_r = page_rect.translate(Vec2::new(0.0, 2.0));
+                    ui.painter().rect_filled(
+                        shadow_r,
+                        CornerRadius::same(2),
+                        Color32::from_rgba_unmultiplied(0, 0, 0, 22),
+                    );
+                    ui.painter()
+                        .rect_filled(page_rect, CornerRadius::ZERO, Color32::WHITE);
+
+                    if let Some((_, tex)) = state.doc_preview.pdf_textures.get(&(idx as u32)) {
+                        egui::Image::new((tex.id(), page_rect.size())).paint_at(ui, page_rect);
+                    } else if stage_rect.intersects(page_rect) {
+                        ui.painter().text(
+                            page_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            format!("Rendering page {page_num}..."),
+                            FontId::proportional(13.0),
+                            Color32::from_rgb(0x66, 0x77, 0x81),
+                        );
+                    }
+
+                    ui.painter().rect_stroke(
+                        page_rect,
+                        CornerRadius::ZERO,
+                        Stroke::new(1.0, Color32::from_rgb(0xD0, 0xD6, 0xDC)),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                ui.add_space(24.0);
+            });
+        });
+
+    if scroll_target.is_none() && !visible_pages.is_empty() && closest_page != state.doc_preview.current_page {
+        state.doc_preview.current_page = closest_page;
+        state.doc_preview.page_input = closest_page.to_string();
+    }
+
+    if let Some(worker) = state.doc_preview.pdf_worker.as_ref() {
+        let mut to_req = Vec::new();
+        for p in visible_pages {
+            if p > 0 {
+                to_req.push(p - 1);
+            }
+            to_req.push(p);
+            if ((p + 1) as usize) < page_count {
+                to_req.push(p + 1);
+            }
+        }
+        to_req.sort_unstable();
+        to_req.dedup();
+        for p in to_req {
+            let needs_render = match state.doc_preview.pdf_textures.get(&p) {
+                Some((cached_w, _)) => *cached_w != target_px,
+                None => true,
+            };
+            if needs_render && state.doc_preview.pdf_in_flight.insert((p, target_px)) {
+                worker.request_page(p, target_px);
+            }
+        }
+    }
+}
+
+fn render_parsed_pages_canvas(
+    ui: &mut egui::Ui,
+    stage_rect: Rect,
+    state: &mut LightboxState,
+    pages: &[DocSheetPage],
+    notice: Option<&str>,
+    smooth_zoom: f32,
+) {
+    let base_w = (stage_rect.width() - 96.0).clamp(320.0, 820.0);
+    let page_w = (base_w * smooth_zoom).round();
+    let scroll_target = state.doc_preview.pending_scroll_to_page.take();
+    let query = state.doc_preview.search_query.trim().to_string();
+    let embedded = state.doc_preview.embedded_textures.clone();
+
+    let mut child = ui.new_child(UiBuilder::new().max_rect(stage_rect));
+    child.set_clip_rect(stage_rect);
+    let viewport_mid_y = stage_rect.center().y;
+    let mut closest_page = state.doc_preview.current_page;
+    let mut best_dist = f32::MAX;
+
+    egui::ScrollArea::both()
+        .id_salt("doc_parsed_pages_scroll")
+        .auto_shrink([false, false])
+        .show(&mut child, |ui| {
+            let content_w = (page_w + 64.0).max(stage_rect.width());
+            ui.set_min_width(content_w);
+            ui.vertical_centered(|ui| {
+                ui.add_space(16.0);
+                if let Some(msg) = notice {
+                    egui::Frame::new()
+                        .fill(Color32::from_rgb(0xFF, 0xF8, 0xDC))
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(0xE6, 0xCF, 0x8B)))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(egui::Margin::symmetric(12, 7))
+                        .show(ui, |ui| {
+                            ui.set_max_width(page_w);
+                            ui.label(
+                                RichText::new(msg)
+                                    .size(11.5)
+                                    .color(Color32::from_rgb(0x5C, 0x44, 0x00)),
+                            );
+                        });
+                    ui.add_space(10.0);
+                }
+
+                for (idx, sheet) in pages.iter().enumerate() {
+                    let page_num = idx + 1;
+                    let min_h = (page_w * sheet.aspect_ratio).round();
+                    let pad = (42.0 * smooth_zoom).clamp(18.0, 64.0);
+                    let inner_w = (page_w - pad * 2.0).max(160.0);
+
+                    let sheet_resp = egui::Frame::new()
+                        .fill(Color32::WHITE)
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(0xD0, 0xD6, 0xDC)))
+                        .corner_radius(CornerRadius::same(2))
+                        .inner_margin(egui::Margin::same(pad.round() as i8))
+                        .show(ui, |ui| {
+                            ui.set_min_width(inner_w);
+                            ui.set_max_width(inner_w);
+                            ui.set_min_height((min_h - pad * 2.0).max(120.0));
+                            for block in &sheet.blocks {
+                                render_doc_block(
+                                    ui,
+                                    block,
+                                    inner_w,
+                                    smooth_zoom,
+                                    &embedded,
+                                    &query,
+                                );
+                            }
+                        });
+
+                    if scroll_target == Some(page_num) {
+                        ui.scroll_to_rect(sheet_resp.response.rect.expand(12.0), Some(Align::TOP));
+                    }
+                    let dist = (sheet_resp.response.rect.center().y - viewport_mid_y).abs();
+                    if dist < best_dist {
+                        best_dist = dist;
+                        closest_page = page_num;
+                    }
+                    ui.add_space(18.0);
+                }
+                ui.add_space(16.0);
+            });
+        });
+
+    if scroll_target.is_none() && closest_page != state.doc_preview.current_page {
+        state.doc_preview.current_page = closest_page;
+        state.doc_preview.page_input = closest_page.to_string();
+    }
+}
+
+fn render_doc_block(
+    ui: &mut egui::Ui,
+    block: &DocBlock,
+    inner_w: f32,
+    zoom: f32,
+    embedded: &HashMap<String, TextureHandle>,
+    query: &str,
+) {
+    let ink = Color32::from_rgb(0x11, 0x1B, 0x21);
+    let q_lower = query.to_ascii_lowercase();
+
+    match block {
+        DocBlock::Paragraph {
+            align,
+            heading,
+            list_prefix,
+            runs,
+            space_before,
+            space_after,
+        } => {
+            if *space_before > 0.0 {
+                ui.add_space(space_before * zoom);
+            }
+            let base_pt = match heading {
+                Some(1) => 20.0,
+                Some(2) => 16.0,
+                Some(3) => 14.0,
+                Some(_) => 13.0,
+                None => 12.0,
+            };
+            let mut job = egui::text::LayoutJob::default();
+            job.wrap.max_width = inner_w;
+            job.halign = match align {
+                DocAlign::Center => Align::Center,
+                DocAlign::Right => Align::Max,
+                DocAlign::Left | DocAlign::Justify => Align::LEFT,
+            };
+
+            if let Some(prefix) = list_prefix {
+                job.append(
+                    &format!("{prefix}  "),
+                    0.0,
+                    egui::TextFormat {
+                        font_id: FontId::proportional((base_pt * zoom).clamp(9.0, 32.0)),
+                        color: ink,
+                        ..Default::default()
+                    },
+                );
+            }
+
+            for run in runs {
+                let pt = run
+                    .size_pt
+                    .map(|p| p as f32)
+                    .unwrap_or(base_pt);
+                let sz = (pt * zoom).clamp(8.5, 44.0);
+                let font_id = if run.code {
+                    FontId::monospace(sz)
+                } else {
+                    crate::ui::theme::wa_font_id(
+                        ui.ctx(),
+                        sz,
+                        run.bold || heading.is_some(),
+                        run.italic,
+                        false,
+                    )
+                };
+                let col = run
+                    .color
+                    .map(|[r, g, b]| Color32::from_rgb(r, g, b))
+                    .unwrap_or(ink);
+                let underline = if run.underline {
+                    Stroke::new(1.0, col)
+                } else {
+                    Stroke::NONE
+                };
+                let strikethrough = if run.strike {
+                    Stroke::new(1.0, col)
+                } else {
+                    Stroke::NONE
+                };
+                let base_bg = if run.code {
+                    Color32::from_rgb(0xF1, 0xF3, 0xF5)
+                } else {
+                    Color32::TRANSPARENT
+                };
+
+                append_highlighted_doc_run(
+                    &mut job,
+                    &run.text,
+                    &q_lower,
+                    egui::TextFormat {
+                        font_id,
+                        color: col,
+                        background: base_bg,
+                        underline,
+                        strikethrough,
+                        ..Default::default()
+                    },
+                );
+            }
+            ui.label(job);
+            if *space_after > 0.0 {
+                ui.add_space(space_after * zoom);
+            }
+        }
+        DocBlock::Table { rows, has_header } => {
+            let cols = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
+            let col_w = (inner_w / cols as f32).max(40.0);
+            egui::Frame::new()
+                .stroke(Stroke::new(1.0, Color32::from_rgb(0xB8, 0xC0, 0xC8)))
+                .show(ui, |ui| {
+                    ui.set_max_width(inner_w);
+                    for (r_idx, row) in rows.iter().enumerate() {
+                        let is_hdr = *has_header && r_idx == 0;
+                        let bg = if is_hdr {
+                            Color32::from_rgb(0xF0, 0xF3, 0xF6)
+                        } else if r_idx % 2 == 1 {
+                            Color32::from_rgb(0xFA, 0xFB, 0xFC)
+                        } else {
+                            Color32::WHITE
+                        };
+                        let row_resp = egui::Frame::new().fill(bg).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                for c_idx in 0..cols {
+                                    let cell_txt = row.get(c_idx).map(String::as_str).unwrap_or("");
+                                    let cell_w = (col_w - 1.0).max(32.0);
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(cell_w, 0.0),
+                                        Layout::top_down(Align::LEFT),
+                                        |ui| {
+                                            ui.set_min_width(cell_w);
+                                            egui::Frame::new()
+                                                .inner_margin(egui::Margin::symmetric(6, 4))
+                                                .show(ui, |ui| {
+                                                    let mut rt = RichText::new(cell_txt)
+                                                        .size((11.0 * zoom).clamp(8.5, 22.0))
+                                                        .color(ink);
+                                                    if is_hdr {
+                                                        rt = rt.strong();
+                                                    }
+                                                    ui.add(egui::Label::new(rt).wrap());
+                                                });
+                                        },
+                                    );
+                                }
+                            });
+                        });
+                        if r_idx + 1 < rows.len() {
+                            let r = row_resp.response.rect;
+                            ui.painter().line_segment(
+                                [r.left_bottom(), r.right_bottom()],
+                                Stroke::new(1.0, Color32::from_rgb(0xD0, 0xD6, 0xDC)),
+                            );
+                        }
+                    }
+                });
+            ui.add_space(6.0 * zoom);
+        }
+        DocBlock::Image { key } => {
+            if let Some(tex) = embedded.get(key) {
+                let sz = fit_image_size(tex.resolution_vec2(), Vec2::new(inner_w, 420.0 * zoom));
+                ui.add_space(4.0 * zoom);
+                ui.vertical_centered(|ui| {
+                    ui.image((tex.id(), sz));
+                });
+                ui.add_space(6.0 * zoom);
+            }
+        }
+        DocBlock::CodeBlock { text } => {
+            egui::Frame::new()
+                .fill(Color32::from_rgb(0xF6, 0xF8, 0xFA))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(0xDC, 0xE1, 0xE6)))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_min_width((inner_w - 22.0).max(120.0));
+                    let mut job = egui::text::LayoutJob::default();
+                    job.wrap.max_width = (inner_w - 22.0).max(120.0);
+                    append_highlighted_doc_run(
+                        &mut job,
+                        text,
+                        &q_lower,
+                        egui::TextFormat {
+                            font_id: FontId::monospace((11.0 * zoom).clamp(8.5, 22.0)),
+                            color: ink,
+                            ..Default::default()
+                        },
+                    );
+                    ui.label(job);
+                });
+            ui.add_space(6.0 * zoom);
+        }
+        DocBlock::HorizontalRule => {
+            ui.add_space(4.0 * zoom);
+            let (r, _) = ui.allocate_exact_size(Vec2::new(inner_w, 2.0), Sense::hover());
+            ui.painter().line_segment(
+                [r.left_center(), r.right_center()],
+                Stroke::new(1.0, Color32::from_rgb(0xD0, 0xD6, 0xDC)),
+            );
+            ui.add_space(4.0 * zoom);
+        }
+    }
+}
+
+fn append_highlighted_doc_run(
+    job: &mut egui::text::LayoutJob,
+    text: &str,
+    q_lower: &str,
+    base_fmt: egui::TextFormat,
+) {
+    if q_lower.is_empty() {
+        job.append(text, 0.0, base_fmt);
+        return;
+    }
+    let hay_lower = text.to_ascii_lowercase();
+    if hay_lower.len() != text.len() {
+        if hay_lower.contains(q_lower) {
+            let mut fmt = base_fmt;
+            fmt.background = Color32::from_rgb(0xFF, 0xEB, 0x3B);
+            job.append(text, 0.0, fmt);
+        } else {
+            job.append(text, 0.0, base_fmt);
+        }
+        return;
+    }
+    let mut start = 0usize;
+    while let Some(rel) = hay_lower[start..].find(q_lower) {
+        let hit = start + rel;
+        if hit > start {
+            job.append(&text[start..hit], 0.0, base_fmt.clone());
+        }
+        let end = hit + q_lower.len();
+        let mut hl_fmt = base_fmt.clone();
+        hl_fmt.background = Color32::from_rgb(0xFF, 0xEB, 0x3B);
+        job.append(&text[hit..end], 0.0, hl_fmt);
+        start = end;
+    }
+    if start < text.len() {
+        job.append(&text[start..], 0.0, base_fmt);
+    }
+}
+
+fn render_parsed_spreadsheet_canvas(
+    ui: &mut egui::Ui,
+    stage_rect: Rect,
+    state: &mut LightboxState,
+    sheets: &[SpreadsheetSheet],
+    smooth_zoom: f32,
+) {
+    if sheets.is_empty() {
+        return;
+    }
+    let active_idx = state.doc_preview.active_sheet.min(sheets.len() - 1);
+    let mut content_top = stage_rect.top();
+
+    if sheets.len() > 1 {
+        let tab_h = 34.0;
+        let tab_rect = Rect::from_min_size(
+            pos2(stage_rect.left(), content_top),
+            Vec2::new(stage_rect.width(), tab_h),
+        );
+        ui.painter()
+            .rect_filled(tab_rect, CornerRadius::ZERO, Color32::from_rgb(0xF1, 0xF3, 0xF5));
+        ui.painter().line_segment(
+            [tab_rect.left_bottom(), tab_rect.right_bottom()],
+            Stroke::new(1.0, Color32::from_rgb(0xD0, 0xD6, 0xDC)),
+        );
+        let mut t_ui = ui.new_child(UiBuilder::new().max_rect(tab_rect.shrink2(Vec2::new(12.0, 4.0))));
+        t_ui.horizontal(|ui| {
+            for (idx, sh) in sheets.iter().enumerate() {
+                let selected = idx == active_idx;
+                let bg = if selected {
+                    Color32::WHITE
+                } else {
+                    Color32::from_rgb(0xE4, 0xE7, 0xEB)
+                };
+                if pill_button(
+                    ui,
+                    &sh.name,
+                    bg,
+                    Color32::from_rgb(0x11, 0x1B, 0x21),
+                    Stroke::new(1.0, Color32::from_rgb(0xC5, 0xCC, 0xD3)),
+                    6,
+                    Vec2::new(64.0, 24.0),
+                    true,
+                )
+                .clicked()
+                {
+                    state.doc_preview.active_sheet = idx;
+                }
+            }
+        });
+        content_top += tab_h;
+    }
+
+    let sheet = &sheets[active_idx];
+    let body_rect = Rect::from_min_max(pos2(stage_rect.left(), content_top), stage_rect.max);
+    let mut child = ui.new_child(UiBuilder::new().max_rect(body_rect));
+    child.set_clip_rect(body_rect);
+    let q_lower = state.doc_preview.search_query.trim().to_ascii_lowercase();
+    let ink = Color32::from_rgb(0x11, 0x1B, 0x21);
+    let hdr_ink = Color32::from_rgb(0x47, 0x55, 0x69);
+    let col_w = (128.0 * smooth_zoom).clamp(72.0, 260.0);
+    let row_num_w = (44.0 * smooth_zoom).clamp(32.0, 72.0);
+    let row_h = (26.0 * smooth_zoom).clamp(18.0, 44.0);
+    let font_sz = (11.5 * smooth_zoom).clamp(8.5, 22.0);
+
+    egui::ScrollArea::both()
+        .id_salt(("doc_sheet_scroll", active_idx))
+        .auto_shrink([false, false])
+        .show(&mut child, |ui| {
+            ui.add_space(14.0);
+            if let Some(note) = &sheet.truncated_note {
+                ui.horizontal(|ui| {
+                    ui.add_space(16.0);
+                    ui.label(
+                        RichText::new(note)
+                            .size(11.5)
+                            .color(Color32::from_rgb(0x66, 0x4D, 0x03)),
+                    );
+                });
+                ui.add_space(6.0);
+            }
+            ui.horizontal(|ui| {
+                ui.add_space(16.0);
+                egui::Frame::new()
+                    .fill(Color32::WHITE)
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(0xC5, 0xCC, 0xD3)))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = Vec2::ZERO;
+                        // Column letter header
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            let (corner, _) =
+                                ui.allocate_exact_size(Vec2::new(row_num_w, row_h), Sense::hover());
+                            ui.painter().rect_filled(
+                                corner,
+                                CornerRadius::ZERO,
+                                Color32::from_rgb(0xEA, 0xEE, 0xF2),
+                            );
+                            for c in 0..sheet.col_count {
+                                let (cr, _) =
+                                    ui.allocate_exact_size(Vec2::new(col_w, row_h), Sense::hover());
+                                ui.painter().rect_filled(
+                                    cr,
+                                    CornerRadius::ZERO,
+                                    Color32::from_rgb(0xEA, 0xEE, 0xF2),
+                                );
+                                ui.painter().rect_stroke(
+                                    cr,
+                                    CornerRadius::ZERO,
+                                    Stroke::new(0.8, Color32::from_rgb(0xD0, 0xD6, 0xDC)),
+                                    egui::StrokeKind::Inside,
+                                );
+                                paint_ink_centered_text(
+                                    ui.painter(),
+                                    cr.center(),
+                                    &excel_col_name(c),
+                                    FontId::proportional(font_sz),
+                                    hdr_ink,
+                                );
+                            }
+                        });
+
+                        for (r_idx, row) in sheet.rows.iter().enumerate() {
+                            let row_bg = if r_idx == 0 {
+                                Color32::from_rgb(0xF6, 0xF8, 0xFA)
+                            } else if r_idx % 2 == 1 {
+                                Color32::WHITE
+                            } else {
+                                Color32::from_rgb(0xFB, 0xFC, 0xFD)
+                            };
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                let (nr, _) = ui.allocate_exact_size(
+                                    Vec2::new(row_num_w, row_h),
+                                    Sense::hover(),
+                                );
+                                ui.painter().rect_filled(
+                                    nr,
+                                    CornerRadius::ZERO,
+                                    Color32::from_rgb(0xF3, 0xF5, 0xF7),
+                                );
+                                ui.painter().rect_stroke(
+                                    nr,
+                                    CornerRadius::ZERO,
+                                    Stroke::new(0.8, Color32::from_rgb(0xD0, 0xD6, 0xDC)),
+                                    egui::StrokeKind::Inside,
+                                );
+                                paint_ink_centered_text(
+                                    ui.painter(),
+                                    nr.center(),
+                                    &(r_idx + 1).to_string(),
+                                    FontId::proportional(font_sz * 0.9),
+                                    hdr_ink,
+                                );
+
+                                for c_idx in 0..sheet.col_count {
+                                    let val = row.get(c_idx).map(String::as_str).unwrap_or("");
+                                    let (cr, resp) = ui.allocate_exact_size(
+                                        Vec2::new(col_w, row_h),
+                                        Sense::hover(),
+                                    );
+                                    let matched = !q_lower.is_empty()
+                                        && val.to_ascii_lowercase().contains(&q_lower);
+                                    let cell_bg = if matched {
+                                        Color32::from_rgb(0xFF, 0xF5, 0x9D)
+                                    } else {
+                                        row_bg
+                                    };
+                                    ui.painter().rect_filled(cr, CornerRadius::ZERO, cell_bg);
+                                    ui.painter().rect_stroke(
+                                        cr,
+                                        CornerRadius::ZERO,
+                                        Stroke::new(0.8, Color32::from_rgb(0xDE, 0xE2, 0xE6)),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    if !val.is_empty() {
+                                        let font = FontId::proportional(font_sz);
+                                        let fitted = truncate_to_width(
+                                            ui.painter(),
+                                            val,
+                                            &font,
+                                            (col_w - 10.0).max(20.0),
+                                        );
+                                        let g = ui.painter().layout_no_wrap(fitted, font, ink);
+                                        ui.painter().galley(
+                                            pos2(cr.left() + 6.0, cr.center().y - g.size().y * 0.5),
+                                            g,
+                                            ink,
+                                        );
+                                        if val.len() > 16 {
+                                            resp.on_hover_text(val);
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    });
+                ui.add_space(20.0);
+            });
+            ui.add_space(20.0);
+        });
+}
+
+fn excel_col_name(mut idx: usize) -> String {
+    let mut chars = Vec::new();
+    loop {
+        chars.push((b'A' + (idx % 26) as u8) as char);
+        if idx < 26 {
+            break;
+        }
+        idx = idx / 26 - 1;
+    }
+    chars.into_iter().rev().collect()
+}
+
+fn render_archive_list_canvas(
+    ui: &mut egui::Ui,
+    stage_rect: Rect,
+    format_label: &str,
+    entries: &[(String, u64)],
+    smooth_zoom: f32,
+) {
+    let sheet_w = ((stage_rect.width() - 96.0).clamp(320.0, 740.0) * smooth_zoom).round();
+    let total_bytes: u64 = entries.iter().map(|(_, s)| *s).sum();
+    let mut child = ui.new_child(UiBuilder::new().max_rect(stage_rect));
+    child.set_clip_rect(stage_rect);
+
+    egui::ScrollArea::both()
+        .id_salt("doc_archive_scroll")
+        .auto_shrink([false, false])
+        .show(&mut child, |ui| {
+            ui.set_min_width((sheet_w + 48.0).max(stage_rect.width()));
+            ui.vertical_centered(|ui| {
+                ui.add_space(18.0);
+                egui::Frame::new()
+                    .fill(Color32::WHITE)
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(0xD0, 0xD6, 0xDC)))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(egui::Margin::same(20))
+                    .show(ui, |ui| {
+                        ui.set_min_width((sheet_w - 40.0).max(200.0));
+                        ui.set_max_width((sheet_w - 40.0).max(200.0));
+                        let ink = Color32::from_rgb(0x11, 0x1B, 0x21);
+                        let muted = Color32::from_rgb(0x54, 0x65, 0x6F);
+                        ui.label(
+                            RichText::new(format!(
+                                "{format_label} Archive · {} files ({})",
+                                entries.len(),
+                                format_file_size(total_bytes)
+                            ))
+                            .strong()
+                            .size(14.0)
+                            .color(ink),
+                        );
+                        ui.add_space(10.0);
+                        for (name, sz) in entries {
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(name).size(12.0).color(ink),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(format_file_size(*sz))
+                                            .size(11.5)
+                                            .color(muted),
+                                    );
+                                });
+                            });
+                            ui.separator();
+                        }
+                    });
+                ui.add_space(24.0);
+            });
+        });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_doc_floating_pill(
+    ui: &mut egui::Ui,
+    stage_rect: Rect,
+    state: &mut LightboxState,
+    total_pages: usize,
+    pill_bg: Color32,
+    pill_border: Color32,
+    fg: Color32,
+    muted: Color32,
+    hover_bg: Color32,
+) {
+    let show_pages = total_pages > 1;
+    let pill_w = 42.0;
+    let pill_h = if show_pages { 216.0 } else { 78.0 };
+    let pill_rect = Rect::from_min_size(
+        pos2(
+            stage_rect.right() - pill_w - 18.0,
+            stage_rect.bottom() - pill_h - 18.0,
+        ),
+        Vec2::new(pill_w, pill_h),
+    );
+
+    let shadow_r = pill_rect.translate(Vec2::new(0.0, 2.0));
+    ui.painter().rect_filled(
+        shadow_r,
+        CornerRadius::same(12),
+        Color32::from_rgba_unmultiplied(0, 0, 0, 28),
+    );
+    ui.painter()
+        .rect_filled(pill_rect, CornerRadius::same(12), pill_bg);
+    ui.painter().rect_stroke(
+        pill_rect,
+        CornerRadius::same(12),
+        Stroke::new(1.0, pill_border),
+        egui::StrokeKind::Inside,
+    );
+
+    let mut p_ui = ui.new_child(UiBuilder::new().max_rect(pill_rect.shrink2(Vec2::new(5.0, 8.0))));
+    p_ui.vertical_centered(|ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        if show_pages {
+            let edit_resp = ui.add_sized(
+                Vec2::new(30.0, 24.0),
+                egui::TextEdit::singleline(&mut state.doc_preview.page_input)
+                    .align(egui::Align2::CENTER_CENTER)
+                    .font(FontId::proportional(11.5))
+                    .text_color(fg),
+            );
+            if edit_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                if let Ok(parsed_p) = state.doc_preview.page_input.trim().parse::<usize>() {
+                    let target = parsed_p.clamp(1, total_pages);
+                    state.doc_preview.current_page = target;
+                    state.doc_preview.page_input = target.to_string();
+                    state.doc_preview.pending_scroll_to_page = Some(target);
+                } else {
+                    state.doc_preview.page_input = state.doc_preview.current_page.to_string();
+                }
+            }
+            ui.label(
+                RichText::new(total_pages.to_string())
+                    .size(11.0)
+                    .color(muted),
+            );
+            let (div1, _) = ui.allocate_exact_size(Vec2::new(24.0, 1.0), Sense::hover());
+            ui.painter()
+                .line_segment([div1.left_center(), div1.right_center()], Stroke::new(1.0, pill_border));
+
+            let up_enabled = state.doc_preview.current_page > 1;
+            if doc_pill_icon_btn(ui, "Previous page", hover_bg, up_enabled, |p, c| {
+                paint_chevron_up(p, c, 13.0, if up_enabled { fg } else { muted });
+            })
+            .clicked()
+                && up_enabled
+            {
+                let target = state.doc_preview.current_page - 1;
+                state.doc_preview.current_page = target;
+                state.doc_preview.page_input = target.to_string();
+                state.doc_preview.pending_scroll_to_page = Some(target);
+            }
+
+            let dn_enabled = state.doc_preview.current_page < total_pages;
+            if doc_pill_icon_btn(ui, "Next page", hover_bg, dn_enabled, |p, c| {
+                paint_chevron_down(p, c, 13.0, if dn_enabled { fg } else { muted });
+            })
+            .clicked()
+                && dn_enabled
+            {
+                let target = state.doc_preview.current_page + 1;
+                state.doc_preview.current_page = target;
+                state.doc_preview.page_input = target.to_string();
+                state.doc_preview.pending_scroll_to_page = Some(target);
+            }
+
+            let (div2, _) = ui.allocate_exact_size(Vec2::new(24.0, 1.0), Sense::hover());
+            ui.painter()
+                .line_segment([div2.left_center(), div2.right_center()], Stroke::new(1.0, pill_border));
+        }
+
+        let zoom_pct = (state.zoom * 100.0).round() as u32;
+        if doc_pill_icon_btn(
+            ui,
+            &format!("Zoom in ({zoom_pct}%)"),
+            hover_bg,
+            state.zoom < 3.0,
+            |p, c| {
+                paint_plus_icon(p, c, 14.0, fg);
+            },
+        )
+        .clicked()
+        {
+            state.zoom = (state.zoom + 0.25).clamp(0.5, 3.0);
+        }
+
+        if doc_pill_icon_btn(
+            ui,
+            &format!("Zoom out ({zoom_pct}%)"),
+            hover_bg,
+            state.zoom > 0.5,
+            |p, c| {
+                paint_minus_icon(p, c, 14.0, fg);
+            },
+        )
+        .clicked()
+        {
+            state.zoom = (state.zoom - 0.25).clamp(0.5, 3.0);
+        }
+    });
+}
+
+fn doc_pill_icon_btn(
+    ui: &mut egui::Ui,
+    tooltip: &str,
+    hover_bg: Color32,
+    enabled: bool,
+    paint_icon: impl FnOnce(&egui::Painter, egui::Pos2),
+) -> egui::Response {
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), sense);
+    let resp = resp
+        .on_hover_cursor(if enabled {
+            CursorIcon::PointingHand
+        } else {
+            CursorIcon::Default
+        })
+        .on_hover_text(tooltip);
+    if enabled && resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(7), hover_bg);
+    }
+    paint_icon(ui.painter(), rect.center());
+    resp
 }
 
 #[cfg(test)]
@@ -2766,6 +4616,7 @@ mod tests {
                     duration_secs: None,
                     video_note: false,
                     gif_playback: false,
+                    page_count: None,
                     downloading: false,
                 }),
                 status: crate::model::MessageStatus::Read,
@@ -2903,6 +4754,7 @@ mod tests {
                         duration_secs: None,
                         video_note: false,
                         gif_playback: false,
+                        page_count: None,
                         downloading: false,
                     }),
                     status: crate::model::MessageStatus::Read,
@@ -3112,5 +4964,165 @@ mod tests {
                 "Timestamp {lbl} ink center y={ink_y} must align with play y={play_y} and knob y={knob_y}"
             );
         }
+    }
+
+    #[test]
+    fn document_preview_lightbox_renders_word_and_spreadsheet_and_closes_on_escape() {
+        let ctx = egui::Context::default();
+        let pal_light = WaPalette::light();
+        let pal_dark = WaPalette::dark();
+        let mut cache = UiCache::default();
+        let chat_jid = "628111000888@s.whatsapp.net".to_string();
+        cache.upsert_chat(crate::model::ChatSummary {
+            jid: chat_jid.clone(),
+            name: "Tester".to_string(),
+            last_timestamp: 1_710_000_000,
+            ..Default::default()
+        });
+        cache.upsert_message(
+            crate::model::ChatMessage {
+                id: "doc_prev_1".to_string(),
+                chat_jid: chat_jid.clone(),
+                sender_jid: chat_jid.clone(),
+                sender_name: "Tester".to_string(),
+                text: String::new(),
+                timestamp: 1_710_000_000,
+                from_me: false,
+                media: Some(crate::model::MediaAttachment {
+                    kind: MediaKind::Document,
+                    filename: "Sample_Report.docx".to_string(),
+                    mime_type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document".to_string(),
+                    caption: None,
+                    local_path: None,
+                    thumbnail_path: None,
+                    width: None,
+                    height: None,
+                    direct_path: None,
+                    media_key: None,
+                    file_sha256: None,
+                    file_enc_sha256: None,
+                    file_length: 120_000,
+                    view_once: false,
+                    view_once_opened: false,
+                    view_once_phone_only: false,
+                    duration_secs: None,
+                    video_note: false,
+                    gif_playback: false,
+                    page_count: Some(2),
+                    downloading: false,
+                }),
+                status: crate::model::MessageStatus::Read,
+                quoted_preview: None,
+                quoted_msg_id: None,
+                reactions: Vec::new(),
+                receipts: Vec::new(),
+                edited: false,
+                deleted: false,
+                starred: false,
+                forwarding_score: 0,
+                poll: None,
+                contacts: Vec::new(),
+            },
+            None,
+            false,
+        );
+
+        let mut lb = LightboxState::default();
+        lb.open_document_preview(chat_jid.clone(), "doc_prev_1".to_string());
+        lb.doc_preview.loading = false;
+        lb.doc_preview.raw_bytes = Some(Arc::new(b"synthetic".to_vec()));
+        lb.doc_preview.parsed_doc = Some(ParsedDocument::Pages {
+            format_label: "DOCX".to_string(),
+            pages: vec![
+                DocSheetPage {
+                    aspect_ratio: 1.414,
+                    blocks: vec![DocBlock::Paragraph {
+                        align: DocAlign::Left,
+                        heading: Some(1),
+                        list_prefix: None,
+                        runs: vec![crate::doc_preview::DocRun::plain("LAPORAN PENGUJIAN")],
+                        space_before: 0.0,
+                        space_after: 4.0,
+                    }],
+                },
+                DocSheetPage {
+                    aspect_ratio: 1.414,
+                    blocks: vec![DocBlock::Table {
+                        rows: vec![
+                            vec!["Komponen".to_string(), "Hasil".to_string()],
+                            vec!["Auth".to_string(), "Lulus".to_string()],
+                        ],
+                        has_header: true,
+                    }],
+                },
+            ],
+            embedded_images: HashMap::new(),
+            notice: None,
+        });
+
+        let (cmd_tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(1040.0, 680.0));
+
+        for pal in [&pal_light, &pal_dark] {
+            let out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    let c = ui.ctx().clone();
+                    let _ = render_lightbox(&c, pal, &cache, &mut lb, &cmd_tx);
+                },
+            );
+            assert!(
+                !out.shapes.is_empty(),
+                "Document preview lightbox should render shapes"
+            );
+        }
+
+        // Spreadsheet mode renders cleanly too
+        lb.doc_preview.parsed_doc = Some(ParsedDocument::Spreadsheet {
+            format_label: "XLSX".to_string(),
+            sheets: vec![SpreadsheetSheet {
+                name: "Nilai".to_string(),
+                rows: vec![
+                    vec!["Nama".to_string(), "Skor".to_string()],
+                    vec!["Team Alpha".to_string(), "98".to_string()],
+                ],
+                col_count: 2,
+                truncated_note: None,
+            }],
+        });
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let c = ui.ctx().clone();
+                let _ = render_lightbox(&c, &pal_light, &cache, &mut lb, &cmd_tx);
+            },
+        );
+
+        // Escape closes lightbox and clears raw preview memory
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                let c = ui.ctx().clone();
+                let _ = render_lightbox(&c, &pal_light, &cache, &mut lb, &cmd_tx);
+            },
+        );
+        assert!(!lb.is_open());
+        assert!(lb.doc_preview.raw_bytes.is_none());
     }
 }

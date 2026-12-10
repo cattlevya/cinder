@@ -1,5 +1,5 @@
 #define MyAppName "Cinder"
-#define MyAppVersion "0.2.1"
+#define MyAppVersion "0.3.0"
 #define MyAppPublisher "cattlevya"
 #define MyAppURL "https://github.com/cattlevya/cinder"
 #define MyAppSupportURL "https://github.com/cattlevya/cinder/issues"
@@ -34,7 +34,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 
 [Files]
-Source: "..\Cinder.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\cinder.exe"; DestDir: "{app}"; DestName: "Cinder.exe"; Flags: ignoreversion
 Source: "..\assets\fonts\AppleColorEmoji.ttf"; DestDir: "{app}\assets\fonts"; Flags: ignoreversion
 
 [Icons]

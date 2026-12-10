@@ -14,7 +14,8 @@ use crate::ui::avatars::AvatarCache;
 use crate::ui::icons::{
     IosActionIcon, lerp_color, paint_bubble_tail_with_stroke, paint_camera_icon,
     paint_chevron_down, paint_chevron_left, paint_chevron_up, paint_close_icon,
-    paint_download_icon, paint_eye_slash_icon, paint_forward_icon, paint_ink_centered_text,
+    paint_doc_file_icon, paint_download_icon, paint_eye_slash_icon, paint_forward_icon,
+    paint_ink_centered_text,
     paint_ios_action_icon, paint_mic_icon, paint_pause_icon, paint_photo_icon, paint_play_icon,
     paint_plus_icon, paint_receipt_ticks, paint_search_icon, paint_send_arrow_icon,
     paint_star_icon, paint_sticker_icon, paint_sync_icon, paint_view_once_icon,
@@ -267,6 +268,12 @@ pub struct ChatViewState {
     pub drafts: HashMap<String, String>,
     pub composer_drafts: HashMap<String, ChatComposerDraft>,
     pub pending_mentions: Vec<(String, String)>,
+    pub mention_selected_idx: usize,
+    pub mention_last_query: Option<(usize, String)>,
+    pub mention_dismissed_at: Option<usize>,
+    pub mention_scroll_to_selected: bool,
+    pub group_members_fetched: HashSet<String>,
+    pub group_members_loading: HashSet<String>,
     pub unread_divider: Option<(String, u32)>,
     pub pending_scroll: Option<ChatScrollTarget>,
     pub scrolled_up: bool,
@@ -361,6 +368,12 @@ impl Default for ChatViewState {
             drafts: HashMap::new(),
             composer_drafts: HashMap::new(),
             pending_mentions: Vec::new(),
+            mention_selected_idx: 0,
+            mention_last_query: None,
+            mention_dismissed_at: None,
+            mention_scroll_to_selected: false,
+            group_members_fetched: HashSet::new(),
+            group_members_loading: HashSet::new(),
             unread_divider: None,
             pending_scroll: None,
             scrolled_up: false,
@@ -408,6 +421,10 @@ impl ChatViewState {
         self.forward_msg = None;
         self.forward_search.clear();
         self.message_info_modal = None;
+        self.mention_selected_idx = 0;
+        self.mention_last_query = None;
+        self.mention_dismissed_at = None;
+        self.mention_scroll_to_selected = false;
     }
 
     pub fn stash_composer_for_chat(&mut self, chat_jid: &str) {
@@ -656,12 +673,25 @@ pub enum ChatAction {
         target_jid: String,
         msg: ChatMessage,
     },
+    OpenForwardModal(ChatMessage),
     JoinGroupInvite(String),
     OpenWaLink(WaLinkTarget),
     OpenMediaLightbox {
         chat_jid: String,
         msg_id: String,
         auto_open_video: bool,
+    },
+    OpenDocumentPreview {
+        chat_jid: String,
+        msg_id: String,
+    },
+    SaveDocumentPreview {
+        chat_jid: String,
+        msg_id: String,
+    },
+    OpenDocumentExternal {
+        chat_jid: String,
+        msg_id: String,
     },
     OpenAvatarLightbox {
         jid: String,
@@ -2268,8 +2298,14 @@ pub fn render_chat_composer(
     let mut action = ChatAction::None;
 
     let modal_open = state.has_blocking_modal();
+    let mention_popup_active = chat_jid.ends_with("@g.us")
+        && !state.show_attach_menu
+        && !state.show_sticker_picker
+        && trailing_mention_query(&state.draft)
+            .is_some_and(|(at_idx, _)| state.mention_dismissed_at != Some(at_idx));
     if !modal_open
         && state.voice_recorder.is_none()
+        && !mention_popup_active
         && (state.show_attach_menu
             || state.show_sticker_picker
             || state.replying_to.is_some()
@@ -2815,6 +2851,143 @@ pub fn render_chat_composer(
         state.replying_to = None;
         state.composer_focus_requested = true;
     }
+    let mut mention_popup_data: Option<(usize, Vec<MentionSuggestion>)> = None;
+    if !modal_open
+        && chat_jid.ends_with("@g.us")
+        && state.voice_recorder.is_none()
+        && !state.show_attach_menu
+        && !state.show_sticker_picker
+        && let Some((at_idx, q_slice)) = trailing_mention_query(&state.draft)
+    {
+        let q = q_slice.to_string();
+        if state
+            .mention_last_query
+            .as_ref()
+            .is_none_or(|(prev_at, prev_q)| *prev_at != at_idx || prev_q != &q)
+        {
+            state.mention_selected_idx = 0;
+            state.mention_dismissed_at = None;
+            state.mention_last_query = Some((at_idx, q.clone()));
+        }
+        if state.mention_dismissed_at != Some(at_idx) {
+            if cache
+                .chats
+                .get(chat_jid)
+                .is_none_or(|c| c.participants.is_empty())
+                && !state.group_members_fetched.contains(chat_jid)
+                && state.group_members_loading.insert(chat_jid.to_string())
+            {
+                let _ = cmd_tx.send(UiCommand::FetchChatProfile {
+                    chat_jid: chat_jid.to_string(),
+                    is_group: true,
+                });
+            }
+            let mention_options = build_group_mention_suggestions(cache, chat_jid, &q);
+            if !mention_options.is_empty() {
+                if state.mention_selected_idx >= mention_options.len() {
+                    state.mention_selected_idx = mention_options.len() - 1;
+                }
+                let mut accepted_by_key = false;
+                if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                    state.mention_dismissed_at = Some(at_idx);
+                    state.composer_focus_requested = true;
+                } else if focused {
+                    let mut arrow_delta: isize = 0;
+                    ui.input_mut(|i| {
+                        i.events.retain(|ev| {
+                            if let egui::Event::Key {
+                                key,
+                                pressed: true,
+                                modifiers,
+                                ..
+                            } = ev
+                                && !modifiers.shift
+                                && !modifiers.ctrl
+                                && !modifiers.alt
+                                && !modifiers.command
+                            {
+                                match key {
+                                    egui::Key::ArrowDown => {
+                                        arrow_delta += 1;
+                                        return false;
+                                    }
+                                    egui::Key::ArrowUp => {
+                                        arrow_delta -= 1;
+                                        return false;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            true
+                        });
+                    });
+                    if arrow_delta != 0 {
+                        let n = mention_options.len() as isize;
+                        let next = (state.mention_selected_idx as isize + arrow_delta).rem_euclid(n);
+                        state.mention_selected_idx = next as usize;
+                        state.mention_scroll_to_selected = true;
+                    }
+                    let tab_pressed =
+                        ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab));
+                    let mut plain_enter_pressed = false;
+                    if !tab_pressed {
+                        ui.input_mut(|i| {
+                            i.events.retain(|ev| {
+                                if !plain_enter_pressed
+                                    && let egui::Event::Key {
+                                        key: egui::Key::Enter,
+                                        pressed: true,
+                                        modifiers,
+                                        ..
+                                    } = ev
+                                    && !modifiers.shift
+                                    && !modifiers.ctrl
+                                    && !modifiers.alt
+                                    && !modifiers.command
+                                {
+                                    plain_enter_pressed = true;
+                                    false
+                                } else {
+                                    true
+                                }
+                            });
+                        });
+                    }
+                    if (tab_pressed || plain_enter_pressed)
+                        && let Some(selected) = mention_options.get(state.mention_selected_idx)
+                    {
+                        apply_mention_selection(
+                            &mut state.draft,
+                            &mut state.pending_mentions,
+                            at_idx,
+                            selected,
+                        );
+                        state.mention_selected_idx = 0;
+                        state.mention_last_query = None;
+                        state.mention_dismissed_at = None;
+                        state.mention_scroll_to_selected = false;
+                        state.composer_focus_requested = true;
+                        if let Some(mut ts) = egui::TextEdit::load_state(ctx, edit_id) {
+                            let end = egui::text::CCursor::new(state.draft.chars().count());
+                            ts.cursor
+                                .set_char_range(Some(egui::text::CCursorRange::one(end)));
+                            ts.store(ctx, edit_id);
+                        }
+                        accepted_by_key = true;
+                    }
+                }
+                if !accepted_by_key && state.mention_dismissed_at != Some(at_idx) {
+                    mention_popup_data = Some((at_idx, mention_options));
+                }
+            }
+        }
+    } else {
+        state.mention_selected_idx = 0;
+        state.mention_last_query = None;
+        state.mention_dismissed_at = None;
+        state.mention_scroll_to_selected = false;
+    }
+
     let mut enter_send = false;
     let can_enter_send = focused
         || (!state.pending_attachments.is_empty()
@@ -3587,26 +3760,199 @@ pub fn render_chat_composer(
     }
 
     // Group @mention autocomplete popup above composer left edge
-    if !modal_open
-        && chat_jid.ends_with("@g.us")
-        && capsule_rect != Rect::NOTHING
-        && !state.show_attach_menu
-        && !state.show_sticker_picker
-        && let Some((at_idx, q)) = trailing_mention_query(&state.draft)
-        && let Some(chat) = cache.chats.get(chat_jid)
+    if capsule_rect != Rect::NOTHING
+        && let Some((at_idx, mention_options)) = mention_popup_data
     {
-        let q_lower = q.to_ascii_lowercase();
-        let mut suggestions: Vec<(String, String)> = Vec::new();
-        let mut seen_jids = HashSet::new();
+        let shadow = egui::epaint::Shadow {
+            offset: [0, 4],
+            blur: 14,
+            spread: 0,
+            color: Color32::from_rgba_unmultiplied(0, 0, 0, 32),
+        };
+        let popup_w = 290.0;
+        let row_w = popup_w - 18.0;
+        let pointer_moved = ui.input(|i| i.pointer.delta().length_sq() > 0.25);
+        let is_loading_members = state.group_members_loading.contains(chat_jid)
+            && cache
+                .chats
+                .get(chat_jid)
+                .is_none_or(|c| c.participants.is_empty());
+        let area_resp = egui::Area::new(ui.make_persistent_id("wa_mention_autocomplete"))
+            .order(egui::Order::Foreground)
+            .pivot(egui::Align2::LEFT_BOTTOM)
+            .fixed_pos(pos2(capsule_rect.left(), capsule_rect.top() - 8.0))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(pal.bg_surface)
+                    .stroke(Stroke::new(1.0, pal.border_interactive))
+                    .corner_radius(CornerRadius::same(12))
+                    .shadow(shadow)
+                    .inner_margin(egui::Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.set_width(popup_w);
+                        egui::ScrollArea::vertical()
+                            .id_salt("wa_mention_scroll")
+                            .max_height(240.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 3.0;
+                                for (idx, item) in mention_options.iter().enumerate() {
+                                    let is_selected = idx == state.mention_selected_idx;
+                                    let (label, row_h, bg, fg, stroke, hover_tip) = match item {
+                                        MentionSuggestion::All { member_count } => {
+                                            let lbl = if *member_count > 0 {
+                                                format!("@all · Tag all ({member_count} members)")
+                                            } else {
+                                                "@all · Tag all members".to_string()
+                                            };
+                                            let (fill, border) = if is_selected {
+                                                (pal.accent_soft, Stroke::new(1.5, pal.accent))
+                                            } else {
+                                                (
+                                                    pal.bg_elevated,
+                                                    Stroke::new(1.0, pal.border_interactive),
+                                                )
+                                            };
+                                            (
+                                                lbl,
+                                                28.0,
+                                                fill,
+                                                pal.accent_text,
+                                                border,
+                                                Some("Mention everyone in this group (Enter/Tab)"),
+                                            )
+                                        }
+                                        MentionSuggestion::Member { display_name, .. } => {
+                                            let (fill, fg_col, border) = if is_selected {
+                                                (
+                                                    pal.accent_soft,
+                                                    pal.accent_text,
+                                                    Stroke::new(1.5, pal.accent),
+                                                )
+                                            } else {
+                                                (
+                                                    pal.bg_elevated,
+                                                    pal.text_primary,
+                                                    Stroke::new(1.0, pal.divider),
+                                                )
+                                            };
+                                            (
+                                                format!("@{display_name}"),
+                                                26.0,
+                                                fill,
+                                                fg_col,
+                                                border,
+                                                None,
+                                            )
+                                        }
+                                    };
+                                    let mut resp = wide_pill_button(
+                                        ui,
+                                        &label,
+                                        bg,
+                                        fg,
+                                        stroke,
+                                        8,
+                                        Vec2::new(row_w, row_h),
+                                        true,
+                                    );
+                                    if let Some(tip) = hover_tip {
+                                        resp = resp.on_hover_text(tip);
+                                    }
+                                    if is_selected && state.mention_scroll_to_selected {
+                                        resp.scroll_to_me(Some(egui::Align::Center));
+                                        state.mention_scroll_to_selected = false;
+                                    }
+                                    if pointer_moved && resp.hovered() {
+                                        state.mention_selected_idx = idx;
+                                    }
+                                    if resp.clicked() {
+                                        apply_mention_selection(
+                                            &mut state.draft,
+                                            &mut state.pending_mentions,
+                                            at_idx,
+                                            item,
+                                        );
+                                        state.mention_selected_idx = 0;
+                                        state.mention_last_query = None;
+                                        state.mention_dismissed_at = None;
+                                        state.mention_scroll_to_selected = false;
+                                        state.composer_focus_requested = true;
+                                        if let Some(mut ts) = egui::TextEdit::load_state(ctx, edit_id)
+                                        {
+                                            let end = egui::text::CCursor::new(
+                                                state.draft.chars().count(),
+                                            );
+                                            ts.cursor.set_char_range(Some(
+                                                egui::text::CCursorRange::one(end),
+                                            ));
+                                            ts.store(ctx, edit_id);
+                                        }
+                                    }
+                                }
+                                if is_loading_members {
+                                    ui.add_space(2.0);
+                                    ui.label(
+                                        egui::RichText::new("Loading group members...")
+                                            .size(11.0)
+                                            .color(pal.text_muted),
+                                    );
+                                }
+                            });
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new("Up/Down navigate · Enter/Tab select · Esc close")
+                                .size(10.5)
+                                .color(pal.text_muted),
+                        );
+                    });
+            });
+        ctx.move_to_top(area_resp.response.layer_id);
+    }
+
+    action
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MentionSuggestion {
+    All {
+        member_count: usize,
+    },
+    Member {
+        display_name: String,
+        target_jid: String,
+    },
+}
+
+pub(crate) fn build_group_mention_suggestions(
+    cache: &UiCache,
+    chat_jid: &str,
+    query: &str,
+) -> Vec<MentionSuggestion> {
+    let q_lower = query.to_ascii_lowercase();
+    let show_all_option = q_lower.is_empty()
+        || "all".starts_with(&q_lower)
+        || "semua".starts_with(&q_lower)
+        || "everyone".starts_with(&q_lower);
+
+    let mut members: Vec<MentionSuggestion> = Vec::new();
+    let mut seen_jids = HashSet::new();
+    let mut other_member_count = 0usize;
+
+    if let Some(chat) = cache.chats.get(chat_jid) {
         for m in &chat.participants {
             let lookup_jid = m.phone_jid.as_deref().unwrap_or(m.jid.as_str());
             if cache.is_own_chat(lookup_jid) || cache.is_own_chat(&m.jid) {
                 continue;
             }
             let canon = cache.canonical_chat_jid(lookup_jid);
+            let m_canon = cache.canonical_chat_jid(&m.jid);
             if !seen_jids.insert(canon.clone()) {
                 continue;
             }
+            seen_jids.insert(m_canon.clone());
+            other_member_count += 1;
+
             let mut dname = cache.display_name(lookup_jid);
             if dname.starts_with("Contact ...") || dname.starts_with('+') {
                 let alt = cache.display_name(&m.jid);
@@ -3614,60 +3960,115 @@ pub fn render_chat_composer(
                     dname = alt;
                 }
             }
-            if q_lower.is_empty() || dname.to_ascii_lowercase().contains(&q_lower) {
-                suggestions.push((dname, canon));
-                if suggestions.len() >= 6 {
-                    break;
-                }
-            }
-        }
-        if !suggestions.is_empty() {
-            let shadow = egui::epaint::Shadow {
-                offset: [0, 4],
-                blur: 14,
-                spread: 0,
-                color: Color32::from_rgba_unmultiplied(0, 0, 0, 32),
+            let target_jid = if canon.split('@').next().is_some_and(|u| {
+                !u.is_empty() && u.chars().all(|c| c.is_ascii_digit())
+            }) {
+                canon
+            } else if m_canon.split('@').next().is_some_and(|u| {
+                !u.is_empty() && u.chars().all(|c| c.is_ascii_digit())
+            }) {
+                m_canon
+            } else {
+                canon
             };
-            egui::Area::new(ui.make_persistent_id("wa_mention_autocomplete"))
-                .order(egui::Order::Foreground)
-                .pivot(egui::Align2::LEFT_BOTTOM)
-                .fixed_pos(pos2(capsule_rect.left(), capsule_rect.top() - 8.0))
-                .show(ctx, |ui| {
-                    egui::Frame::new()
-                        .fill(pal.bg_surface)
-                        .stroke(Stroke::new(1.0, pal.border_interactive))
-                        .corner_radius(CornerRadius::same(12))
-                        .shadow(shadow)
-                        .inner_margin(egui::Margin::same(6))
-                        .show(ui, |ui| {
-                            ui.set_width(240.0);
-                            ui.spacing_mut().item_spacing.y = 3.0;
-                            for (dname, canon_jid) in suggestions {
-                                if wide_pill_button(
-                                    ui,
-                                    &format!("@{dname}"),
-                                    pal.bg_elevated,
-                                    pal.text_primary,
-                                    Stroke::new(1.0, pal.divider),
-                                    8,
-                                    Vec2::new(228.0, 26.0),
-                                    true,
-                                )
-                                .clicked()
-                                {
-                                    let token = format!("@{dname}");
-                                    state.draft.replace_range(at_idx.., &format!("{token} "));
-                                    state.pending_mentions.retain(|(t, _)| t != &token);
-                                    state.pending_mentions.push((token, canon_jid));
-                                    state.composer_focus_requested = true;
-                                }
-                            }
-                        });
+            let phone_digits = target_jid.split('@').next().unwrap_or("").to_ascii_lowercase();
+            let raw_digits = m.jid.split('@').next().unwrap_or("").to_ascii_lowercase();
+            if q_lower.is_empty()
+                || dname.to_ascii_lowercase().contains(&q_lower)
+                || phone_digits.contains(&q_lower)
+                || raw_digits.contains(&q_lower)
+            {
+                members.push(MentionSuggestion::Member {
+                    display_name: dname,
+                    target_jid,
                 });
+            }
         }
     }
 
-    action
+    if other_member_count == 0
+        && let Some(msgs) = cache.messages.get(chat_jid)
+    {
+        for msg in msgs.iter().rev() {
+            if msg.from_me || msg.sender_jid.trim().is_empty() {
+                continue;
+            }
+            let canon = cache.canonical_chat_jid(&msg.sender_jid);
+            if cache.is_own_chat(&canon) || cache.is_own_chat(&msg.sender_jid) {
+                continue;
+            }
+            if !seen_jids.insert(canon.clone()) {
+                continue;
+            }
+            other_member_count += 1;
+            let dname = cache.resolve_sender_name(&msg.sender_jid, &msg.sender_name);
+            let digits = canon.split('@').next().unwrap_or("").to_ascii_lowercase();
+            if q_lower.is_empty()
+                || dname.to_ascii_lowercase().contains(&q_lower)
+                || digits.contains(&q_lower)
+            {
+                members.push(MentionSuggestion::Member {
+                    display_name: dname,
+                    target_jid: canon,
+                });
+            }
+        }
+    }
+
+    members.sort_by(|a, b| {
+        let (an, aj) = match a {
+            MentionSuggestion::Member {
+                display_name,
+                target_jid,
+            } => (display_name, target_jid),
+            MentionSuggestion::All { .. } => unreachable!(),
+        };
+        let (bn, bj) = match b {
+            MentionSuggestion::Member {
+                display_name,
+                target_jid,
+            } => (display_name, target_jid),
+            MentionSuggestion::All { .. } => unreachable!(),
+        };
+        let a_is_fallback = an.starts_with('+') || an.starts_with("Contact ...");
+        let b_is_fallback = bn.starts_with('+') || bn.starts_with("Contact ...");
+        a_is_fallback
+            .cmp(&b_is_fallback)
+            .then_with(|| an.to_ascii_lowercase().cmp(&bn.to_ascii_lowercase()))
+            .then_with(|| aj.cmp(bj))
+    });
+
+    let mut suggestions = Vec::with_capacity(members.len() + usize::from(show_all_option));
+    if show_all_option {
+        suggestions.push(MentionSuggestion::All {
+            member_count: other_member_count,
+        });
+    }
+    suggestions.extend(members);
+    suggestions
+}
+
+pub(crate) fn apply_mention_selection(
+    draft: &mut String,
+    pending_mentions: &mut Vec<(String, String)>,
+    at_idx: usize,
+    item: &MentionSuggestion,
+) {
+    let (token, target_jid) = match item {
+        MentionSuggestion::All { .. } => (
+            "@all".to_string(),
+            crate::model::MENTION_ALL_SENTINEL.to_string(),
+        ),
+        MentionSuggestion::Member {
+            display_name,
+            target_jid,
+        } => (format!("@{display_name}"), target_jid.clone()),
+    };
+    if at_idx <= draft.len() && draft.is_char_boundary(at_idx) {
+        draft.replace_range(at_idx.., &format!("{token} "));
+    }
+    pending_mentions.retain(|(t, _)| t != &token);
+    pending_mentions.push((token, target_jid));
 }
 
 pub(crate) fn trailing_mention_query(draft: &str) -> Option<(usize, &str)> {
@@ -3751,14 +4152,28 @@ fn dispatch_composer_submit(chat_jid: &str, state: &mut ChatViewState) -> ChatAc
     let mut mentioned_jids = Vec::new();
     for (token, jid) in mentions {
         if wire_text.contains(&token) {
-            let digits = crate::model::jid_display_fallback(&jid);
-            if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
-                wire_text = wire_text.replace(&token, &format!("@{digits}"));
-            }
-            if !mentioned_jids.contains(&jid) {
-                mentioned_jids.push(jid);
+            if jid == crate::model::MENTION_ALL_SENTINEL {
+                if !mentioned_jids.contains(&jid) {
+                    mentioned_jids.push(jid);
+                }
+            } else {
+                let digits = crate::model::jid_display_fallback(&jid);
+                if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+                    wire_text = wire_text.replace(&token, &format!("@{digits}"));
+                }
+                if !mentioned_jids.contains(&jid) {
+                    mentioned_jids.push(jid);
+                }
             }
         }
+    }
+    if chat_jid.ends_with("@g.us")
+        && crate::model::contains_mention_all_token(&wire_text)
+        && !mentioned_jids
+            .iter()
+            .any(|j| j == crate::model::MENTION_ALL_SENTINEL)
+    {
+        mentioned_jids.push(crate::model::MENTION_ALL_SENTINEL.to_string());
     }
     let reply_to = state.replying_to.take();
     ChatAction::SendText {
@@ -5918,7 +6333,13 @@ fn estimate_single_bubble_height(
                         if med.local_path.is_some() { 150.0 } else { 112.0 }
                     }
                     MediaKind::Audio => 40.0,
-                    MediaKind::Document => 52.0,
+                    MediaKind::Document => {
+                        if med.thumbnail_path.is_some() {
+                            174.0
+                        } else {
+                            62.0
+                        }
+                    }
                 };
                 h += card_h + 6.0;
             }
@@ -8239,27 +8660,51 @@ fn attach_bubble_context_menu(
                                 });
                                 ui.close();
                             }
+                        } else if media.kind == MediaKind::Document {
+                            if ui.button("Preview Document").clicked() {
+                                *out_action = Some(ChatAction::OpenDocumentPreview {
+                                    chat_jid: msg.chat_jid.clone(),
+                                    msg_id: msg.id.clone(),
+                                });
+                                ui.close();
+                            }
+                            if ui.button("Open Externally").clicked() {
+                                open_file_in_os(local);
+                                ui.close();
+                            }
                         } else if ui.button(format!("Open {}", media.kind.label())).clicked() {
                             open_file_in_os(local);
                             ui.close();
                         }
-                    } else if media.can_download()
-                        && !media.downloading
-                        && ui.button(format!("Download {}", media.kind.label())).clicked()
-                    {
-                        let _ = cmd_tx.send(UiCommand::DownloadMedia {
-                            chat_jid: msg.chat_jid.clone(),
-                            msg_id: msg.id.clone(),
-                            sender_jid: msg.sender_jid.clone(),
-                            from_me: msg.from_me,
-                            media: media.clone(),
-                            silent: false,
-                        });
-                        *out_action = Some(ChatAction::StartDownload {
-                            chat_jid: msg.chat_jid.clone(),
-                            msg_id: msg.id.clone(),
-                        });
-                        ui.close();
+                    } else {
+                        if media.kind == MediaKind::Document
+                            && media.can_download()
+                            && ui.button("Preview Without Saving").clicked()
+                        {
+                            *out_action = Some(ChatAction::OpenDocumentPreview {
+                                chat_jid: msg.chat_jid.clone(),
+                                msg_id: msg.id.clone(),
+                            });
+                            ui.close();
+                        }
+                        if media.can_download()
+                            && !media.downloading
+                            && ui.button(format!("Download {}", media.kind.label())).clicked()
+                        {
+                            let _ = cmd_tx.send(UiCommand::DownloadMedia {
+                                chat_jid: msg.chat_jid.clone(),
+                                msg_id: msg.id.clone(),
+                                sender_jid: msg.sender_jid.clone(),
+                                from_me: msg.from_me,
+                                media: media.clone(),
+                                silent: false,
+                            });
+                            *out_action = Some(ChatAction::StartDownload {
+                                chat_jid: msg.chat_jid.clone(),
+                                msg_id: msg.id.clone(),
+                            });
+                            ui.close();
+                        }
                     }
                 }
             }
@@ -9786,158 +10231,261 @@ fn render_bubble_inner(
                 }
             }
             MediaKind::Document => {
-                let doc_w = card_w.clamp(210.0, 272.0);
+                let doc_w = card_w.clamp(244.0, 296.0);
+                let light_out = msg.from_me && text_color.r() < 128;
+                let is_dark_surface = !msg.from_me && pal.bg_surface.r() < 128;
                 let card_bg = if msg.from_me {
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 24)
+                    if light_out {
+                        Color32::from_rgba_unmultiplied(0, 0, 0, 12)
+                    } else {
+                        Color32::from_rgba_unmultiplied(0, 0, 0, 38)
+                    }
+                } else if is_dark_surface {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 14)
                 } else {
-                    pal.bg_surface
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 11)
                 };
                 let card_stroke = if msg.from_me {
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 42)
+                    if light_out {
+                        Color32::from_rgba_unmultiplied(0, 0, 0, 26)
+                    } else {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 36)
+                    }
                 } else {
                     pal.divider
                 };
-                let badge_txt = Path::new(&media.filename)
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|s| s.trim().to_ascii_uppercase())
-                    .filter(|s| !s.is_empty() && s.len() <= 4)
-                    .unwrap_or_else(|| "DOC".to_string());
-                let badge_bg = if msg.from_me {
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 38)
-                } else {
-                    pal.accent_soft
-                };
-                let badge_fg = if msg.from_me {
-                    Color32::WHITE
-                } else {
-                    pal.accent_text
-                };
+                let ext_badge = document_extension_badge(&media.filename);
                 let display_name = if media.filename.trim().is_empty() {
                     media.kind.label().to_string()
                 } else {
                     media.filename.clone()
                 };
-                let meta_sub = if size_label.is_empty() {
-                    badge_txt.clone()
-                } else {
-                    format!("{badge_txt} · {size_label}")
-                };
+                let meta_sub = format_document_meta(media, &ext_badge, &size_label);
+
+                let thumb_tex = media.thumbnail_path.as_ref().and_then(|thumb| {
+                    load_image_texture(
+                        ctx,
+                        thumb,
+                        textures,
+                        failed_images,
+                        Some((decoding_images, decoded_tx)),
+                    )
+                });
+                let can_open_preview =
+                    media.local_path.is_some() || media.can_download();
+
+                let mut preview_clicked = false;
+                let mut dl_clicked = false;
 
                 let doc_resp = egui::Frame::new()
                     .fill(card_bg)
                     .stroke(Stroke::new(1.0, card_stroke))
                     .corner_radius(CornerRadius::same(10))
-                    .inner_margin(egui::Margin::symmetric(8, 7))
+                    .inner_margin(egui::Margin::ZERO)
                     .show(ui, |ui| {
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(doc_w - 16.0, 34.0),
-                            Layout::left_to_right(Align::Center),
-                            |ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                let (badge_r, _) = ui.allocate_exact_size(
-                                    Vec2::new(34.0, 34.0),
-                                    Sense::hover(),
-                                );
-                                ui.painter().rect_filled(
-                                    badge_r,
-                                    CornerRadius::same(7),
-                                    badge_bg,
-                                );
-                                paint_ink_centered_text(
-                                    ui.painter(),
-                                    badge_r.center(),
-                                    &badge_txt,
-                                    FontId::proportional(10.0),
-                                    badge_fg,
-                                );
+                        ui.set_min_width(doc_w);
+                        ui.set_max_width(doc_w);
+                        ui.spacing_mut().item_spacing.y = 0.0;
 
-                                let btn_reserve = if media.local_path.is_some() {
-                                    66.0
-                                } else if media.downloading {
-                                    28.0
-                                } else if media.can_download() {
-                                    80.0
+                        if let Some(tex) = thumb_tex {
+                            let thumb_h = 112.0;
+                            let (thumb_rect, thumb_resp) = ui.allocate_exact_size(
+                                Vec2::new(doc_w, thumb_h),
+                                if can_open_preview {
+                                    Sense::click()
                                 } else {
-                                    0.0
-                                };
-                                let text_w = (doc_w - 16.0 - 34.0 - 16.0 - btn_reserve).max(60.0);
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(text_w, 34.0),
-                                    Layout::top_down(Align::LEFT),
-                                    |ui| {
-                                        ui.spacing_mut().item_spacing.y = 1.0;
-                                        let name_resp = ui.add(
-                                            egui::Label::new(
-                                                RichText::new(&display_name)
-                                                    .size(12.5)
-                                                    .strong()
-                                                    .color(text_color),
-                                            )
-                                            .truncate(),
-                                        );
-                                        if display_name.len() > 22 {
-                                            name_resp.on_hover_text(&display_name);
-                                        }
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(&meta_sub)
-                                                    .size(11.0)
-                                                    .color(meta_color),
-                                            )
-                                            .truncate(),
-                                        );
-                                    },
-                                );
+                                    Sense::hover()
+                                },
+                            );
+                            let top_round = CornerRadius {
+                                nw: 10,
+                                ne: 10,
+                                sw: 0,
+                                se: 0,
+                            };
+                            ui.painter()
+                                .rect_filled(thumb_rect, top_round, Color32::WHITE);
+                            let uv = compute_top_crop_uv(
+                                tex.resolution_vec2(),
+                                thumb_rect.size(),
+                            );
+                            egui::Image::new((tex.id(), thumb_rect.size()))
+                                .uv(uv)
+                                .corner_radius(top_round)
+                                .paint_at(ui, thumb_rect);
+                            ui.painter().line_segment(
+                                [thumb_rect.left_bottom(), thumb_rect.right_bottom()],
+                                Stroke::new(1.0, card_stroke),
+                            );
+                            if can_open_preview {
+                                let t_resp = thumb_resp
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .on_hover_text("Click to preview document");
+                                if t_resp.clicked() {
+                                    preview_clicked = true;
+                                }
+                            }
+                        }
 
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if let Some(local) = &media.local_path {
-                                        if pill_button(
-                                            ui,
-                                            "Open",
-                                            pal.bg_surface,
-                                            pal.text_primary,
-                                            Stroke::new(1.0, pal.border_interactive),
-                                            8,
-                                            Vec2::new(58.0, 26.0),
-                                            true,
-                                        )
-                                        .clicked()
-                                        {
-                                            open_file_in_os(local);
-                                        }
-                                    } else if media.downloading {
-                                        ui.spinner();
-                                    } else if media.can_download()
-                                        && pill_button(
-                                            ui,
-                                            "Download",
-                                            pal.bg_surface,
-                                            pal.text_primary,
-                                            Stroke::new(1.0, pal.border_interactive),
-                                            8,
-                                            Vec2::new(72.0, 26.0),
-                                            true,
-                                        )
-                                        .clicked()
-                                    {
-                                        let _ = cmd_tx.send(UiCommand::DownloadMedia {
-                                            chat_jid: msg.chat_jid.clone(),
-                                            msg_id: msg.id.clone(),
-                                            sender_jid: msg.sender_jid.clone(),
-                                            from_me: msg.from_me,
-                                            media: media.clone(),
-                                            silent: false,
-                                        });
-                                        action = Some(ChatAction::StartDownload {
-                                            chat_jid: msg.chat_jid.clone(),
-                                            msg_id: msg.id.clone(),
-                                        });
-                                    }
-                                });
-                            },
+                        let pad_x = 10.0;
+                        let pad_y = 8.0;
+                        let footer_h = 44.0;
+                        let show_dl_slot = media.downloading
+                            || (media.local_path.is_none() && media.can_download());
+                        let right_reserve = if show_dl_slot { 44.0 } else { 0.0 };
+                        let (footer_rect, _) = ui.allocate_exact_size(
+                            Vec2::new(doc_w, footer_h + pad_y * 2.0),
+                            Sense::hover(),
                         );
+
+                        let preview_hit_rect = Rect::from_min_max(
+                            footer_rect.min,
+                            pos2(
+                                (footer_rect.right() - right_reserve - 4.0)
+                                    .max(footer_rect.left() + 40.0),
+                                footer_rect.bottom(),
+                            ),
+                        );
+                        if can_open_preview {
+                            let hit = ui
+                                .interact(
+                                    preview_hit_rect,
+                                    ui.scope_id().with(("doc_card_preview", &msg.id)),
+                                    Sense::click(),
+                                )
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text(if display_name.len() > 24 {
+                                    format!("{display_name}\nClick to preview document")
+                                } else {
+                                    "Click to preview document".to_string()
+                                });
+                            if hit.clicked() {
+                                preview_clicked = true;
+                            }
+                        }
+
+                        let icon_rect = Rect::from_min_size(
+                            pos2(
+                                footer_rect.left() + pad_x,
+                                footer_rect.center().y - 18.0,
+                            ),
+                            Vec2::new(30.0, 36.0),
+                        );
+                        paint_doc_file_icon(ui.painter(), icon_rect, &ext_badge);
+
+                        let text_left = icon_rect.right() + 10.0;
+                        let text_right =
+                            (footer_rect.right() - pad_x - right_reserve).max(text_left + 40.0);
+                        let text_w = (text_right - text_left).max(40.0);
+                        let name_font = FontId::new(13.0, egui::FontFamily::Proportional);
+                        let fitted_name = truncate_to_width(
+                            ui.painter(),
+                            &display_name,
+                            &name_font,
+                            text_w,
+                        );
+                        let name_g = ui.painter().layout_no_wrap(
+                            fitted_name,
+                            name_font,
+                            text_color,
+                        );
+                        let meta_font = FontId::proportional(11.0);
+                        let fitted_meta = truncate_to_width(
+                            ui.painter(),
+                            &meta_sub,
+                            &meta_font,
+                            text_w,
+                        );
+                        let meta_g = ui.painter().layout_no_wrap(
+                            fitted_meta,
+                            meta_font,
+                            meta_color,
+                        );
+                        let total_text_h = name_g.size().y + 2.0 + meta_g.size().y;
+                        let text_top = footer_rect.center().y - total_text_h * 0.5;
+                        ui.painter().galley(
+                            pos2(text_left, text_top),
+                            name_g.clone(),
+                            text_color,
+                        );
+                        ui.painter().galley(
+                            pos2(text_left, text_top + name_g.size().y + 2.0),
+                            meta_g,
+                            meta_color,
+                        );
+
+                        if show_dl_slot {
+                            let btn_center = pos2(
+                                footer_rect.right() - pad_x - 16.0,
+                                footer_rect.center().y,
+                            );
+                            let dl_rect = Rect::from_center_size(btn_center, Vec2::splat(32.0));
+                            if media.downloading {
+                                let mut sp_ui = ui.new_child(
+                                    egui::UiBuilder::new().max_rect(dl_rect),
+                                );
+                                sp_ui.centered_and_justified(|ui| ui.spinner());
+                            } else if media.local_path.is_none() && media.can_download() {
+                                let dl_resp = ui
+                                    .interact(
+                                        dl_rect,
+                                        ui.scope_id().with(("doc_card_dl", &msg.id)),
+                                        Sense::click(),
+                                    )
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .on_hover_text("Download to disk");
+                                let dl_fill = if dl_resp.hovered() {
+                                    if msg.from_me && !light_out {
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 34)
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(0, 0, 0, 18)
+                                    }
+                                } else {
+                                    Color32::TRANSPARENT
+                                };
+                                let dl_stroke_col = if msg.from_me && !light_out {
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 165)
+                                } else {
+                                    pal.border_interactive
+                                };
+                                ui.painter().circle(
+                                    dl_rect.center(),
+                                    15.0,
+                                    dl_fill,
+                                    Stroke::new(1.2, dl_stroke_col),
+                                );
+                                paint_download_icon(
+                                    ui.painter(),
+                                    dl_rect.center(),
+                                    16.0,
+                                    text_color,
+                                );
+                                if dl_resp.clicked() {
+                                    dl_clicked = true;
+                                }
+                            }
+                        }
                     });
+
+                if dl_clicked {
+                    let _ = cmd_tx.send(UiCommand::DownloadMedia {
+                        chat_jid: msg.chat_jid.clone(),
+                        msg_id: msg.id.clone(),
+                        sender_jid: msg.sender_jid.clone(),
+                        from_me: msg.from_me,
+                        media: media.clone(),
+                        silent: false,
+                    });
+                    action = Some(ChatAction::StartDownload {
+                        chat_jid: msg.chat_jid.clone(),
+                        msg_id: msg.id.clone(),
+                    });
+                } else if preview_clicked {
+                    action = Some(ChatAction::OpenDocumentPreview {
+                        chat_jid: msg.chat_jid.clone(),
+                        msg_id: msg.id.clone(),
+                    });
+                }
                 if action.is_none()
                     && media.local_path.is_none()
                     && !media.downloading
@@ -10622,7 +11170,52 @@ fn resolve_media_card_size(
         }
         MediaKind::Sticker => Vec2::splat(150.0),
         MediaKind::Audio => Vec2::new(max_card_w.clamp(228.0, 276.0), 36.0),
-        MediaKind::Document => Vec2::new(max_card_w.clamp(210.0, 272.0), 48.0),
+        MediaKind::Document => Vec2::new(max_card_w.clamp(244.0, 296.0), 60.0),
+    }
+}
+
+fn document_extension_badge(filename: &str) -> String {
+    Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty() && s.len() <= 5)
+        .unwrap_or_else(|| "DOC".to_string())
+}
+
+pub(crate) fn format_document_meta(
+    media: &MediaAttachment,
+    ext_badge: &str,
+    size_label: &str,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(pages) = media.page_count.filter(|&p| p > 0) {
+        parts.push(if pages == 1 {
+            "1 page".to_string()
+        } else {
+            format!("{pages} pages")
+        });
+    }
+    if !size_label.is_empty() {
+        parts.push(size_label.to_string());
+    }
+    parts.push(ext_badge.to_string());
+    parts.join(" · ")
+}
+
+fn compute_top_crop_uv(img_size: Vec2, target_size: Vec2) -> Rect {
+    if img_size.x <= 0.0 || img_size.y <= 0.0 || target_size.x <= 0.0 || target_size.y <= 0.0 {
+        return Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    }
+    let img_ratio = img_size.x / img_size.y;
+    let dst_ratio = target_size.x / target_size.y;
+    if img_ratio < dst_ratio {
+        let vis_v = (img_ratio / dst_ratio).clamp(0.15, 1.0);
+        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, vis_v))
+    } else {
+        let vis_u = (dst_ratio / img_ratio).clamp(0.15, 1.0);
+        let u_pad = (1.0 - vis_u) * 0.5;
+        Rect::from_min_max(pos2(u_pad, 0.0), pos2(1.0 - u_pad, 1.0))
     }
 }
 
@@ -14267,6 +14860,7 @@ mod tests {
                     duration_secs: None,
                     video_note: false,
                     gif_playback: false,
+                    page_count: None,
                     downloading: false,
                 }),
                 status: MessageStatus::Delivered,
@@ -14313,6 +14907,7 @@ mod tests {
                     duration_secs: None,
                     video_note: false,
                     gif_playback: false,
+                    page_count: None,
                     downloading: false,
                 }),
                 status: MessageStatus::Delivered,
@@ -14526,6 +15121,7 @@ mod tests {
                     duration_secs: None,
                     video_note: false,
                     gif_playback: false,
+                    page_count: None,
                     downloading: false,
                 }),
                 status: MessageStatus::Delivered,
@@ -14779,6 +15375,7 @@ mod tests {
                     duration_secs: None,
                     video_note: false,
                     gif_playback: false,
+                    page_count: None,
                     downloading: false,
                 }),
                 status: MessageStatus::Delivered,
@@ -14825,6 +15422,7 @@ mod tests {
                     duration_secs: None,
                     video_note: false,
                     gif_playback: false,
+                    page_count: None,
                     downloading: false,
                 }),
                 status: MessageStatus::Delivered,
@@ -15238,6 +15836,7 @@ mod tests {
                         duration_secs: None,
                         video_note: false,
                         gif_playback: false,
+                        page_count: None,
                         downloading: false,
                     }),
                     status: MessageStatus::Delivered,
@@ -15753,6 +16352,7 @@ mod tests {
                 duration_secs: None,
                 video_note: false,
                 gif_playback: false,
+                page_count: None,
                 downloading: false,
             }),
             status: MessageStatus::Delivered,
@@ -15795,6 +16395,7 @@ mod tests {
                 duration_secs: None,
                 video_note: false,
                 gif_playback: false,
+                page_count: None,
                 downloading: false,
             }),
             status: MessageStatus::Delivered,
@@ -15982,6 +16583,7 @@ mod tests {
                     duration_secs: None,
                     video_note: false,
                     gif_playback: false,
+                    page_count: None,
                     downloading: false,
                 }),
                 status: MessageStatus::Delivered,
@@ -16161,6 +16763,7 @@ mod tests {
                         duration_secs: None,
                         video_note: false,
                         gif_playback: false,
+                        page_count: None,
                         downloading: false,
                     }),
                     status: MessageStatus::Delivered,
@@ -16316,6 +16919,7 @@ mod tests {
                     duration_secs: None,
                     video_note: false,
                     gif_playback: false,
+                    page_count: None,
                     downloading: false,
                 }),
                 status: MessageStatus::Delivered,
@@ -17140,6 +17744,381 @@ mod tests {
     }
 
     #[test]
+    fn tag_all_submit_and_autocomplete_work_in_groups_only() {
+        let mut grp_auto = ChatViewState {
+            draft: "Kumpul @all jam 9".to_string(),
+            pending_mentions: vec![(
+                "@all".to_string(),
+                crate::model::MENTION_ALL_SENTINEL.to_string(),
+            )],
+            ..Default::default()
+        };
+        match dispatch_composer_submit("120363999@g.us", &mut grp_auto) {
+            ChatAction::SendText {
+                text,
+                mentioned_jids,
+                ..
+            } => {
+                assert_eq!(text, "Kumpul @all jam 9");
+                assert_eq!(mentioned_jids, vec![crate::model::MENTION_ALL_SENTINEL]);
+            }
+            _ => panic!("Expected SendText for @all autocomplete"),
+        }
+
+        let mut grp_typed = ChatViewState {
+            draft: "Halo @semua mohon dicek".to_string(),
+            ..Default::default()
+        };
+        match dispatch_composer_submit("120363999@g.us", &mut grp_typed) {
+            ChatAction::SendText { mentioned_jids, .. } => {
+                assert_eq!(mentioned_jids, vec![crate::model::MENTION_ALL_SENTINEL]);
+            }
+            _ => panic!("Expected SendText for typed @semua in group"),
+        }
+
+        let mut dm_state = ChatViewState {
+            draft: "Halo @all".to_string(),
+            ..Default::default()
+        };
+        match dispatch_composer_submit("628111222333@s.whatsapp.net", &mut dm_state) {
+            ChatAction::SendText { mentioned_jids, .. } => {
+                assert!(mentioned_jids.is_empty());
+            }
+            _ => panic!("Expected SendText for DM"),
+        }
+
+        let ctx = egui::Context::default();
+        let pal = WaPalette::light();
+        let mut cache = UiCache::default();
+        let group_jid = "120363999@g.us".to_string();
+        cache.own_jid = "628111000000@s.whatsapp.net".to_string();
+        cache.upsert_chat(crate::model::ChatSummary {
+            jid: group_jid.clone(),
+            name: "Panitia".to_string(),
+            is_group: true,
+            last_timestamp: 100,
+            participants: vec![
+                crate::model::GroupMember {
+                    jid: "628111000000@s.whatsapp.net".to_string(),
+                    phone_jid: None,
+                    is_admin: true,
+                    is_superadmin: false,
+                },
+                crate::model::GroupMember {
+                    jid: "628111000001@s.whatsapp.net".to_string(),
+                    phone_jid: None,
+                    is_admin: false,
+                    is_superadmin: false,
+                },
+                crate::model::GroupMember {
+                    jid: "628111000002@s.whatsapp.net".to_string(),
+                    phone_jid: None,
+                    is_admin: false,
+                    is_superadmin: false,
+                },
+            ],
+            ..Default::default()
+        });
+        let mut composer_state = ChatViewState {
+            draft: "Halo @".to_string(),
+            ..Default::default()
+        };
+        let (cmd_tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let mdir = std::env::temp_dir();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(760.0, 620.0));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let c = ui.ctx().clone();
+                ui.allocate_space(Vec2::new(720.0, 460.0));
+                let _ = render_chat_composer(
+                    ui,
+                    &c,
+                    &pal,
+                    &cache,
+                    &mdir,
+                    &group_jid,
+                    &mut composer_state,
+                    &cmd_tx,
+                );
+            },
+        );
+        out.textures_delta.clear();
+        out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let c = ui.ctx().clone();
+                ui.allocate_space(Vec2::new(720.0, 460.0));
+                let _ = render_chat_composer(
+                    ui,
+                    &c,
+                    &pal,
+                    &cache,
+                    &mdir,
+                    &group_jid,
+                    &mut composer_state,
+                    &cmd_tx,
+                );
+            },
+        );
+        out.textures_delta.clear();
+        let mut texts = Vec::new();
+        for clipped in &out.shapes {
+            collect_text_rects(&clipped.shape, &mut texts);
+        }
+        let all_pos = texts
+            .iter()
+            .find(|(t, _)| t.contains("@all · Tag all (2 members)"))
+            .map(|(_, r)| r.center())
+            .unwrap_or_else(|| {
+                panic!(
+                    "Expected pinned @all autocomplete option with 2 other members, got texts={texts:?}"
+                )
+            });
+
+        for pressed in [true, false] {
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![
+                        egui::Event::PointerMoved(all_pos),
+                        egui::Event::PointerButton {
+                            pos: all_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    let c = ui.ctx().clone();
+                    ui.allocate_space(Vec2::new(720.0, 460.0));
+                    let _ = render_chat_composer(
+                        ui,
+                        &c,
+                        &pal,
+                        &cache,
+                        &mdir,
+                        &group_jid,
+                        &mut composer_state,
+                        &cmd_tx,
+                    );
+                },
+            );
+        }
+        assert_eq!(composer_state.draft, "Halo @all ");
+        assert!(
+            composer_state
+                .pending_mentions
+                .contains(&("@all".to_string(), crate::model::MENTION_ALL_SENTINEL.to_string()))
+        );
+    }
+
+    #[test]
+    fn group_mention_autocomplete_shows_all_members_and_supports_arrow_enter_esc() {
+        let ctx = egui::Context::default();
+        let pal = WaPalette::light();
+        let mut cache = UiCache::default();
+        let group_jid = "120363888@g.us".to_string();
+        cache.own_jid = "628111000000@s.whatsapp.net".to_string();
+
+        let mut participants = vec![crate::model::GroupMember {
+            jid: "628111000000@s.whatsapp.net".to_string(),
+            phone_jid: None,
+            is_admin: true,
+            is_superadmin: false,
+        }];
+        let names = [
+            "Zaki", "Aldi", "Bima", "Citra", "Dian", "Eko", "Fajar", "Gita", "Hadi", "Indra",
+            "Joko", "Kiki",
+        ];
+        for (i, name) in names.iter().enumerate() {
+            let jid = format!("6281110000{:02}@s.whatsapp.net", i + 1);
+            cache.upsert_push_name(&jid, name);
+            participants.push(crate::model::GroupMember {
+                jid,
+                phone_jid: None,
+                is_admin: false,
+                is_superadmin: false,
+            });
+        }
+        cache.upsert_chat(crate::model::ChatSummary {
+            jid: group_jid.clone(),
+            name: "Kelas TI".to_string(),
+            is_group: true,
+            last_timestamp: 100,
+            participants,
+            ..Default::default()
+        });
+
+        let all_items = build_group_mention_suggestions(&cache, &group_jid, "");
+        assert_eq!(all_items.len(), 13);
+        assert_eq!(
+            all_items[0],
+            MentionSuggestion::All { member_count: 12 }
+        );
+        assert!(matches!(
+            &all_items[1],
+            MentionSuggestion::Member { display_name, .. } if display_name == "Aldi"
+        ));
+        assert!(matches!(
+            &all_items[12],
+            MentionSuggestion::Member { display_name, .. } if display_name == "Zaki"
+        ));
+
+        let mut empty_group_cache = UiCache::default();
+        let g2 = "120363777@g.us".to_string();
+        empty_group_cache.own_jid = "628111000000@s.whatsapp.net".to_string();
+        empty_group_cache.upsert_chat(crate::model::ChatSummary {
+            jid: g2.clone(),
+            name: "Fallback".to_string(),
+            is_group: true,
+            ..Default::default()
+        });
+        empty_group_cache.upsert_message(
+            ChatMessage {
+                id: "m1".to_string(),
+                chat_jid: g2.clone(),
+                sender_jid: "6282220001@s.whatsapp.net".to_string(),
+                sender_name: "Nadia".to_string(),
+                text: "Hi".to_string(),
+                timestamp: 10,
+                from_me: false,
+                media: None,
+                status: MessageStatus::Sent,
+                quoted_preview: None,
+                quoted_msg_id: None,
+                reactions: Vec::new(),
+                receipts: Vec::new(),
+                edited: false,
+                deleted: false,
+                starred: false,
+                forwarding_score: 0,
+                poll: None,
+                contacts: Vec::new(),
+            },
+            None,
+            false,
+        );
+        let fallback_items = build_group_mention_suggestions(&empty_group_cache, &g2, "");
+        assert_eq!(fallback_items.len(), 2);
+        assert!(matches!(
+            &fallback_items[1],
+            MentionSuggestion::Member { display_name, .. } if display_name == "Nadia"
+        ));
+
+        let mut composer_state = ChatViewState {
+            draft: "Halo @".to_string(),
+            composer_focus_requested: true,
+            ..Default::default()
+        };
+        composer_state.group_members_fetched.insert(group_jid.clone());
+        let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mdir = std::env::temp_dir();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(760.0, 620.0));
+        let run_frame = |state: &mut ChatViewState, events: Vec<egui::Event>| -> ChatAction {
+            let mut act = ChatAction::None;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let c = ui.ctx().clone();
+                    ui.allocate_space(Vec2::new(720.0, 460.0));
+                    act = render_chat_composer(
+                        ui,
+                        &c,
+                        &pal,
+                        &cache,
+                        &mdir,
+                        &group_jid,
+                        state,
+                        &cmd_tx,
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            act
+        };
+
+        let _ = run_frame(&mut composer_state, Vec::new());
+        let _ = run_frame(&mut composer_state, Vec::new());
+        let _ = run_frame(
+            &mut composer_state,
+            vec![
+                egui::Event::Key {
+                    key: egui::Key::ArrowDown,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::Key {
+                    key: egui::Key::ArrowDown,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert_eq!(composer_state.mention_selected_idx, 2);
+
+        let _ = run_frame(
+            &mut composer_state,
+            vec![egui::Event::Key {
+                key: egui::Key::ArrowUp,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(composer_state.mention_selected_idx, 1);
+
+        let enter_act = run_frame(
+            &mut composer_state,
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(matches!(enter_act, ChatAction::None));
+        assert_eq!(composer_state.draft, "Halo @Aldi ");
+        assert!(composer_state.pending_mentions.contains(&(
+            "@Aldi".to_string(),
+            "628111000002@s.whatsapp.net".to_string()
+        )));
+
+        composer_state.draft = "Halo @al".to_string();
+        let _ = run_frame(&mut composer_state, Vec::new());
+        let _ = run_frame(
+            &mut composer_state,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(composer_state.mention_dismissed_at, Some(5));
+        assert_eq!(composer_state.draft, "Halo @al");
+    }
+
+    #[test]
     fn short_outgoing_and_incoming_bubbles_center_text_symmetrically_and_clear_scrollbar() {
         let ctx = egui::Context::default();
         let pal = WaPalette::light();
@@ -17354,6 +18333,7 @@ mod tests {
                 duration_secs: None,
                 video_note: false,
                 gif_playback: false,
+                page_count: None,
                 downloading: false,
             }),
             status: MessageStatus::Read,
@@ -17761,6 +18741,7 @@ mod tests {
                     duration_secs: None,
                     video_note: false,
                     gif_playback: false,
+                    page_count: None,
                     downloading: false,
                 }),
                 status: MessageStatus::Delivered,
@@ -18115,6 +19096,7 @@ mod tests {
                     duration_secs: None,
                     video_note: false,
                     gif_playback: false,
+                    page_count: None,
                     downloading: false,
                 }),
                 status: if played {
@@ -18424,6 +19406,7 @@ mod tests {
                     duration_secs: None,
                     video_note: false,
                     gif_playback: false,
+                    page_count: None,
                     downloading: false,
                 }),
                 status: MessageStatus::Delivered,
@@ -19177,6 +20160,7 @@ mod tests {
             duration_secs: Some(14),
             video_note: true,
             gif_playback: false,
+            page_count: None,
             direct_path: None,
             media_key: None,
             file_sha256: None,
@@ -19780,6 +20764,7 @@ mod tests {
                 duration_secs: Some(14),
                 video_note: false,
                 gif_playback: false,
+                page_count: None,
                 downloading: false,
             }),
             status: MessageStatus::Sent,
@@ -20244,6 +21229,7 @@ mod tests {
                 duration_secs: if kind == MediaKind::Audio { Some(4) } else { None },
                 video_note: false,
                 gif_playback: false,
+                page_count: None,
                 downloading: false,
             }),
             status: MessageStatus::Delivered,
@@ -20685,6 +21671,7 @@ mod tests {
                     duration_secs: None,
                     video_note: false,
                     gif_playback: false,
+                    page_count: None,
                     downloading: true,
                 }),
                 status: MessageStatus::Delivered,
@@ -22986,5 +23973,196 @@ mod tests {
             }
             _ => panic!("Clicking resend icon must emit ChatAction::ResendMessage"),
         }
+    }
+
+    #[test]
+    fn wa_ori_document_bubble_renders_thumbnail_metadata_and_previews_without_download() {
+        let ctx = egui::Context::default();
+        let pal = WaPalette::light();
+        let mut cache = UiCache::default();
+        cache.prefs.auto_download.documents = false;
+        let chat_jid = "628120000777@s.whatsapp.net".to_string();
+        cache.upsert_chat(crate::model::ChatSummary {
+            jid: chat_jid.clone(),
+            name: "Teman".to_string(),
+            last_timestamp: 1_710_000_000,
+            ..Default::default()
+        });
+
+        let thumb_dir = std::env::temp_dir().join("cinder_doc_thumb_ui_test");
+        let _ = std::fs::create_dir_all(&thumb_dir);
+        let thumb_path = thumb_dir.join("page1_preview.png");
+        let img = image::RgbaImage::from_pixel(120, 160, image::Rgba([255, 255, 255, 255]));
+        img.save(&thumb_path).unwrap();
+
+        cache.upsert_message(
+            ChatMessage {
+                id: "doc_wa_1".to_string(),
+                chat_jid: chat_jid.clone(),
+                sender_jid: chat_jid.clone(),
+                sender_name: "Teman".to_string(),
+                text: String::new(),
+                timestamp: 1_710_000_000,
+                from_me: false,
+                media: Some(MediaAttachment {
+                    kind: MediaKind::Document,
+                    filename: "Laporan_Kelompok_13.pdf".to_string(),
+                    mime_type: "application/pdf".to_string(),
+                    caption: None,
+                    local_path: None,
+                    thumbnail_path: Some(thumb_path.clone()),
+                    width: Some(120),
+                    height: Some(160),
+                    direct_path: Some("/v/doc".to_string()),
+                    media_key: Some(vec![1; 32]),
+                    file_sha256: Some(vec![2; 32]),
+                    file_enc_sha256: Some(vec![3; 32]),
+                    file_length: 2_400_000,
+                    view_once: false,
+                    view_once_opened: false,
+                    view_once_phone_only: false,
+                    duration_secs: None,
+                    video_note: false,
+                    gif_playback: false,
+                    page_count: Some(44),
+                    downloading: false,
+                }),
+                status: MessageStatus::Delivered,
+                quoted_preview: None,
+                quoted_msg_id: None,
+                reactions: Vec::new(),
+                receipts: Vec::new(),
+                edited: false,
+                deleted: false,
+                starred: false,
+                forwarding_score: 0,
+                poll: None,
+                contacts: Vec::new(),
+            },
+            None,
+            false,
+        );
+
+        let mut avatars = AvatarCache::new(thumb_dir.clone());
+        let mut state = ChatViewState::default();
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(760.0, 620.0));
+
+        let mut run_pass = |events: Vec<egui::Event>| {
+            let mut act = ChatAction::None;
+            let out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let c = ui.ctx().clone();
+                    act = render_chat_messages(
+                        ui,
+                        &c,
+                        &pal,
+                        &cache,
+                        &mut avatars,
+                        &chat_jid,
+                        &mut state,
+                        &cmd_tx,
+                    );
+                },
+            );
+            (out, act)
+        };
+
+        let _ = run_pass(Vec::new());
+        let (out0, _) = run_pass(Vec::new());
+        let mut texts = Vec::new();
+        let mut dl_center = None;
+        for clipped in &out0.shapes {
+            collect_text_rects(&clipped.shape, &mut texts);
+            fn find_dl_circle(s: &egui::epaint::Shape, found: &mut Option<Pos2>) {
+                match s {
+                    egui::epaint::Shape::Vec(v) => {
+                        for x in v {
+                            find_dl_circle(x, found);
+                        }
+                    }
+                    egui::epaint::Shape::Circle(c)
+                        if (c.radius - 15.0).abs() < 0.25 && c.stroke.width > 0.5 =>
+                    {
+                        *found = Some(c.center);
+                    }
+                    _ => {}
+                }
+            }
+            find_dl_circle(&clipped.shape, &mut dl_center);
+        }
+
+        let name_pos = texts
+            .iter()
+            .find(|(t, _)| t.contains("Laporan_Kelompok_13"))
+            .map(|(_, r)| r.center())
+            .expect("Expected document filename label");
+        assert!(
+            texts
+                .iter()
+                .any(|(t, _)| t.contains("44 pages") && t.contains("PDF")),
+            "Expected WA Ori metadata with pages and PDF badge, got {texts:?}"
+        );
+        let dl_pos = dl_center.expect("Expected circular download icon button");
+
+        // Clicking card opens in-app preview without downloading to disk
+        let _ = run_pass(vec![
+            egui::Event::PointerMoved(name_pos),
+            egui::Event::PointerButton {
+                pos: name_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let (_, act_preview) = run_pass(vec![
+            egui::Event::PointerMoved(name_pos),
+            egui::Event::PointerButton {
+                pos: name_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        assert!(
+            matches!(act_preview, ChatAction::OpenDocumentPreview { ref msg_id, .. } if msg_id == "doc_wa_1"),
+            "Clicking doc card must open preview"
+        );
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "Opening document preview from card must not trigger DownloadMedia directly"
+        );
+
+        // Clicking circular download button dispatches DownloadMedia
+        let _ = run_pass(vec![
+            egui::Event::PointerMoved(dl_pos),
+            egui::Event::PointerButton {
+                pos: dl_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let (_, act_dl) = run_pass(vec![
+            egui::Event::PointerMoved(dl_pos),
+            egui::Event::PointerButton {
+                pos: dl_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        assert!(matches!(act_dl, ChatAction::StartDownload { .. }));
+        assert!(matches!(
+            cmd_rx.try_recv(),
+            Ok(UiCommand::DownloadMedia { silent: false, .. })
+        ));
+
+        let _ = std::fs::remove_dir_all(&thumb_dir);
     }
 }

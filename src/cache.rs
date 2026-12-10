@@ -2419,6 +2419,40 @@ impl UiCache {
         self.revision = self.revision.wrapping_add(1);
     }
 
+    pub fn sync_sent_message_text(
+        &mut self,
+        chat_jid: &str,
+        temp_id: &str,
+        real_id: Option<&str>,
+        new_text: &str,
+    ) {
+        let canon = self.canonical_chat_jid(chat_jid);
+        let key = if self.messages.contains_key(&canon) {
+            canon
+        } else {
+            chat_jid.to_string()
+        };
+        let mut refreshed_snippet = None;
+        if let Some(list_arc) = self.messages.get_mut(&key) {
+            let list = Arc::make_mut(list_arc);
+            if let Some(idx) = list
+                .iter()
+                .position(|m| m.id == temp_id || real_id.is_some_and(|rid| m.id == rid))
+            {
+                list[idx].text = new_text.to_string();
+                if idx + 1 == list.len() {
+                    refreshed_snippet = Some(message_snippet(&list[idx]));
+                }
+            }
+        }
+        if let Some(snippet) = refreshed_snippet
+            && let Some(chat) = self.chats.get_mut(&key)
+        {
+            chat.last_message = snippet;
+        }
+        self.revision = self.revision.wrapping_add(1);
+    }
+
     pub fn apply_revoke(&mut self, chat_jid: &str, target_msg_id: &str) {
         let key = self.canonical_chat_jid(chat_jid);
         let mut found = false;
@@ -3258,6 +3292,9 @@ impl UiCache {
                                 }
                                 if dst_m.thumbnail_path.is_none() && src_m.thumbnail_path.is_some() {
                                     dst_m.thumbnail_path = src_m.thumbnail_path;
+                                }
+                                if dst_m.page_count.is_none() && src_m.page_count.is_some() {
+                                    dst_m.page_count = src_m.page_count;
                                 }
                             }
                             (None, Some(src_m)) => {
@@ -4461,6 +4498,7 @@ fn merge_existing_message(
                     src.duration_secs = src.duration_secs.or(dst.duration_secs);
                     src.video_note = src.video_note || dst.video_note;
                     src.gif_playback = src.gif_playback || dst.gif_playback;
+                    src.page_count = src.page_count.or(dst.page_count);
                     src.view_once_opened = src.view_once_opened || dst.view_once_opened;
                     src.view_once_phone_only = if src.can_download() {
                         false
@@ -5506,6 +5544,7 @@ mod tests {
                 duration_secs: None,
                 video_note: false,
                 gif_playback: false,
+                page_count: None,
                 downloading: false,
             }),
             status: MessageStatus::Delivered,
@@ -5784,6 +5823,7 @@ mod tests {
             duration_secs: None,
             video_note: false,
             gif_playback: false,
+            page_count: None,
             downloading: false,
         });
         cache.upsert_message(photo_msg, None, false);
@@ -5809,6 +5849,7 @@ mod tests {
             duration_secs: None,
             video_note: false,
             gif_playback: false,
+            page_count: None,
             downloading: false,
         });
         cache.upsert_message(doc_msg, None, false);
@@ -5944,6 +5985,7 @@ mod tests {
                 duration_secs: None,
                 video_note: false,
                 gif_playback: false,
+                page_count: None,
                 downloading: false,
             }),
             status: MessageStatus::Read,
@@ -5989,6 +6031,7 @@ mod tests {
             duration_secs: None,
             video_note: false,
             gif_playback: false,
+            page_count: None,
             downloading: false,
         });
         cache.upsert_message(stale.clone(), None, false);
@@ -6040,6 +6083,7 @@ mod tests {
             duration_secs: None,
             video_note: false,
             gif_playback: false,
+            page_count: None,
             downloading: false,
         });
         cache.upsert_message(tmp, Some(chat), false);
@@ -6331,6 +6375,7 @@ mod tests {
             duration_secs: None,
             video_note: false,
             gif_playback: false,
+            page_count: None,
             downloading: false,
         });
         out_msg.receipts.push(MessageReceipt {
@@ -6362,6 +6407,7 @@ mod tests {
             duration_secs: None,
             video_note: false,
             gif_playback: false,
+            page_count: None,
             downloading: false,
         });
 
@@ -6651,6 +6697,7 @@ mod tests {
                 duration_secs: None,
                 video_note: false,
                 gif_playback: false,
+                page_count: None,
                 downloading: false,
             }),
             status: MessageStatus::Delivered,
@@ -6890,6 +6937,7 @@ mod tests {
                 duration_secs: None,
                 video_note: false,
                 gif_playback: false,
+                page_count: None,
                 downloading: false,
             });
             msgs.push(m);
@@ -7490,6 +7538,7 @@ mod tests {
             duration_secs: None,
             video_note: false,
             gif_playback: false,
+            page_count: None,
             downloading: false,
         });
         cache.upsert_message(msg, Some(dm), true);

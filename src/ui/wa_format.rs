@@ -378,7 +378,7 @@ fn parse_inline_into(
                 digit_end += 1;
             }
             let digit_len = digit_end - 1;
-            if (10..=18).contains(&digit_len)
+            if (7..=20).contains(&digit_len)
                 && let Some(resolver) = mention_resolver
                 && let Some((resolved_name, target_jid)) = resolver(&rest[1..digit_end])
             {
@@ -698,7 +698,8 @@ fn spans_to_layout_job(
                     continue;
                 }
                 let len = text.chars().count();
-                let color = if target_jid.is_some() {
+                let is_tag_all = crate::model::is_mention_all_token(text);
+                let color = if target_jid.is_some() || is_tag_all {
                     colors.link
                 } else {
                     colors.text
@@ -1560,5 +1561,54 @@ mod tests {
                 "628111000099@s.whatsapp.net".to_string()
             ))
         );
+    }
+
+    #[test]
+    fn mention_all_token_renders_in_accent_color_without_contact_target() {
+        let blocks = parse_blocks("Halo @all dan @semua besok libur");
+        match &blocks[0] {
+            WaBlock::Paragraph(spans) => {
+                assert!(spans.iter().any(|s| matches!(
+                    s,
+                    InlineSpan::Mention { text, target_jid: None, .. } if text == "@all"
+                )));
+                assert!(spans.iter().any(|s| matches!(
+                    s,
+                    InlineSpan::Mention { text, target_jid: None, .. } if text == "@semua"
+                )));
+            }
+            other => panic!("Expected paragraph, got {other:?}"),
+        }
+
+        let ctx = egui::Context::default();
+        let pal = WaPalette::light();
+        let colors = FormattedColors::for_bubble(&pal, false);
+        let mut clicked = false;
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(400.0, 120.0))),
+                ..Default::default()
+            },
+            |ui| {
+                let c = ui.ctx().clone();
+                ui.set_max_width(360.0);
+                let mut hovered = false;
+                if render_formatted_message_text(
+                    ui,
+                    &c,
+                    "mention_all_style",
+                    "Halo @all dan @semua",
+                    &colors,
+                    13.5,
+                    None,
+                    &mut hovered,
+                )
+                .is_some()
+                {
+                    clicked = true;
+                }
+            },
+        );
+        assert!(!clicked);
     }
 }

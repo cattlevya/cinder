@@ -627,6 +627,9 @@ impl CinderApp {
                             {
                                 self.request_chat_profile(&target, true);
                             }
+                            if let Some(active) = self.active_chat.clone() {
+                                self.ensure_group_participants_loaded(&active);
+                            }
                             if let Some(link) = self.pending_startup_link.take() {
                                 self.handle_wa_link(link);
                             }
@@ -646,6 +649,7 @@ impl CinderApp {
                             self.communities_state.loading_subgroups.clear();
                             self.communities_state.joining_subgroups.clear();
                             self.sidebar_state.loading_communities = false;
+                            self.chat_state.group_members_loading.clear();
                         }
                     }
                     self.conn = state;
@@ -1161,6 +1165,8 @@ impl CinderApp {
                 }
                 BackendEvent::ChatProfileLoaded { chat_jid, result } => {
                     let canon = self.cache.canonical_chat_jid(&chat_jid);
+                    self.chat_state.group_members_loading.remove(&canon);
+                    self.chat_state.group_members_loading.remove(&chat_jid);
                     let target_jid = self
                         .chat_state
                         .inspected_contact_jid
@@ -1175,6 +1181,9 @@ impl CinderApp {
                     }
                     match result {
                         Ok(upd) => {
+                            if upd.participants.is_some() {
+                                self.chat_state.group_members_fetched.insert(canon.clone());
+                            }
                             if is_open_active {
                                 self.chat_state.profile_error = None;
                             }
@@ -1384,12 +1393,29 @@ impl CinderApp {
                     }
                 }
                 BackendEvent::GroupMetadataRefreshNeeded { group_jid } => {
-                    if matches!(self.conn, ConnectionState::Connected { .. }) {
+                    let canon = self.cache.canonical_chat_jid(&group_jid);
+                    self.chat_state.group_members_fetched.remove(&canon);
+                    self.chat_state.group_members_fetched.remove(&group_jid);
+                    self.chat_state.group_members_loading.remove(&canon);
+                    self.chat_state.group_members_loading.remove(&group_jid);
+                    if self.active_chat.as_deref() == Some(canon.as_str()) {
+                        self.ensure_group_participants_loaded(&canon);
+                    } else if matches!(self.conn, ConnectionState::Connected { .. }) {
                         let _ = self.cmd_tx.send(UiCommand::FetchChatProfile {
                             chat_jid: group_jid,
                             is_group: true,
                         });
                     }
+                }
+                BackendEvent::MessageTextSynced {
+                    chat_jid,
+                    temp_id,
+                    real_id,
+                    text,
+                } => {
+                    self.cache
+                        .sync_sent_message_text(&chat_jid, &temp_id, real_id.as_deref(), &text);
+                    self.cache_dirty = true;
                 }
                 BackendEvent::MessageSendResult {
                     chat_jid,
@@ -1552,6 +1578,38 @@ impl CinderApp {
                 BackendEvent::StatusReceived(item) => {
                     self.cache.upsert_status(item);
                     self.cache_dirty = true;
+                }
+                BackendEvent::DocumentPreviewReady {
+                    chat_jid,
+                    msg_id,
+                    result,
+                } => {
+                    let canon = self.cache.canonical_chat_jid(&chat_jid);
+                    let (filename, mime_type) = self
+                        .cache
+                        .messages
+                        .get(&canon)
+                        .or_else(|| self.cache.messages.get(&chat_jid))
+                        .and_then(|list| list.iter().find(|m| m.id == msg_id))
+                        .and_then(|m| m.media.as_ref())
+                        .map(|a| (a.filename.clone(), a.mime_type.clone()))
+                        .unwrap_or_default();
+                    self.lightbox_state.on_document_preview_ready(
+                        ctx,
+                        &canon,
+                        &msg_id,
+                        &filename,
+                        &mime_type,
+                        result.clone(),
+                    );
+                    self.lightbox_state.on_document_preview_ready(
+                        ctx,
+                        &chat_jid,
+                        &msg_id,
+                        &filename,
+                        &mime_type,
+                        result,
+                    );
                 }
                 BackendEvent::StatusRevoked { status_id } => {
                     self.cache.remove_status(&status_id);
@@ -1921,6 +1979,23 @@ impl CinderApp {
                 auto_open_video,
             } => {
                 self.open_media_lightbox(chat_jid, msg_id, auto_open_video);
+            }
+            ChatAction::OpenDocumentPreview { chat_jid, msg_id } => {
+                if let Some(ctx) = self.egui_ctx_slot.lock().ok().and_then(|g| g.clone()) {
+                    self.open_document_preview(&ctx, chat_jid, msg_id);
+                }
+            }
+            ChatAction::SaveDocumentPreview { chat_jid, msg_id } => {
+                if let Some(ctx) = self.egui_ctx_slot.lock().ok().and_then(|g| g.clone()) {
+                    self.save_document_preview_or_media(&ctx, &chat_jid, &msg_id);
+                }
+            }
+            ChatAction::OpenDocumentExternal { chat_jid, msg_id } => {
+                self.open_document_external(&chat_jid, &msg_id);
+            }
+            ChatAction::OpenForwardModal(msg) => {
+                self.chat_state.forward_msg = Some(msg);
+                self.chat_state.forward_search.clear();
             }
             ChatAction::OpenAlbumLightbox {
                 chat_jid,
@@ -2684,6 +2759,7 @@ impl CinderApp {
                 duration_secs: Some(duration_secs),
                 video_note: false,
                 gif_playback: false,
+                page_count: None,
                 downloading: false,
             }),
             status: MessageStatus::Sending,
@@ -2852,6 +2928,7 @@ impl CinderApp {
                 duration_secs: None,
                 video_note: false,
                 gif_playback: false,
+                page_count: None,
                 downloading: false,
             }),
             status: MessageStatus::Sending,
@@ -2918,6 +2995,7 @@ impl CinderApp {
                 duration_secs: None,
                 video_note: false,
                 gif_playback: false,
+                page_count: None,
                 downloading: false,
             }),
             status: MessageStatus::Sending,
@@ -3101,12 +3179,31 @@ impl CinderApp {
             .get(jid)
             .map(|c| c.is_group)
             .unwrap_or_else(|| jid.ends_with("@g.us"));
+        if is_group {
+            let canon = self.cache.canonical_chat_jid(jid);
+            self.chat_state.group_members_loading.insert(canon);
+        }
         self.chat_state.profile_loading = true;
         self.chat_state.profile_error = None;
         let _ = self.cmd_tx.send(UiCommand::FetchChatProfile {
             chat_jid: jid.to_string(),
             is_group,
         });
+    }
+
+    fn ensure_group_participants_loaded(&mut self, jid: &str) {
+        if !jid.ends_with("@g.us") || !matches!(self.conn, ConnectionState::Connected { .. }) {
+            return;
+        }
+        let canon = self.cache.canonical_chat_jid(jid);
+        if !self.chat_state.group_members_fetched.contains(&canon)
+            && self.chat_state.group_members_loading.insert(canon.clone())
+        {
+            let _ = self.cmd_tx.send(UiCommand::FetchChatProfile {
+                chat_jid: canon,
+                is_group: true,
+            });
+        }
     }
 
     fn after_local_send(&mut self, chat_jid: &str, was_archived: bool, is_pinned: bool) {
@@ -3199,6 +3296,7 @@ impl CinderApp {
         if self.chat_state.show_contact_info {
             self.request_chat_profile(&jid, false);
         }
+        self.ensure_group_participants_loaded(&jid);
         let msg_len = self.cache.messages.get(&jid).map(|v| v.len()).unwrap_or(0);
         if msg_len < 50 && self.chat_state.history_auto_fetched.insert(jid.clone()) {
             self.request_older_history_for_chat(&jid, 50, false);
@@ -3275,6 +3373,162 @@ impl CinderApp {
             grid_mode,
         );
         self.prepare_lightbox_media(chat_jid, msg_id);
+    }
+
+    fn open_document_preview(&mut self, ctx: &egui::Context, chat_jid: String, msg_id: String) {
+        let canon = self.cache.canonical_chat_jid(&chat_jid);
+        let Some(msg) = self
+            .cache
+            .messages
+            .get(&canon)
+            .and_then(|list| list.iter().find(|m| m.id == msg_id))
+            .cloned()
+        else {
+            return;
+        };
+        if msg.is_view_once() {
+            self.toast_banner = Some((
+                "For added privacy, view once media can only be opened on your phone."
+                    .to_string(),
+                false,
+                Instant::now(),
+            ));
+            return;
+        }
+        let Some(media) = msg.media.clone() else {
+            return;
+        };
+        self.chat_state.stop_inline_video();
+        self.lightbox_state
+            .open_document_preview(canon.clone(), msg_id.clone());
+
+        if let Some(local) = media.local_path.as_ref().filter(|p| p.is_file()) {
+            self.lightbox_state.start_document_from_path(
+                ctx,
+                canon,
+                msg_id,
+                local.to_path_buf(),
+            );
+        } else if media.can_download() {
+            let _ = self.cmd_tx.send(UiCommand::FetchDocumentPreview {
+                chat_jid: canon,
+                msg_id,
+                sender_jid: msg.sender_jid,
+                from_me: msg.from_me,
+                media,
+            });
+        } else {
+            self.lightbox_state.on_document_preview_ready(
+                ctx,
+                &canon,
+                &msg_id,
+                &media.filename,
+                &media.mime_type,
+                Err("Document payload is no longer available on the server.".to_string()),
+            );
+        }
+    }
+
+    fn save_document_preview_or_media(
+        &mut self,
+        ctx: &egui::Context,
+        chat_jid: &str,
+        msg_id: &str,
+    ) {
+        let canon = self.cache.canonical_chat_jid(chat_jid);
+        if let Some(bytes) = self.lightbox_state.active_document_bytes(&canon, msg_id)
+            && let Some(media) = self
+                .cache
+                .messages
+                .get(&canon)
+                .and_then(|list| list.iter().find(|m| m.id == msg_id))
+                .and_then(|m| m.media.as_ref())
+        {
+            let default_dir = resolve_save_folder(self.cache.prefs.download_dir.as_deref());
+            let clean_name = suggested_clean_media_filename(media);
+            if let Err(err) = std::fs::create_dir_all(&default_dir) {
+                self.toast_banner = Some((
+                    format!("Could not create download folder: {err}"),
+                    true,
+                    Instant::now(),
+                ));
+                return;
+            }
+            let dest = unique_save_destination(&default_dir, &clean_name);
+            match std::fs::write(&dest, bytes.as_slice()) {
+                Ok(()) => {
+                    self.downloaded_toast = Some((dest, Instant::now()));
+                }
+                Err(err) => {
+                    self.toast_banner = Some((
+                        format!("Could not save file: {err}"),
+                        true,
+                        Instant::now(),
+                    ));
+                }
+            }
+            return;
+        }
+        self.save_media_for_message(ctx, &canon, msg_id, false);
+    }
+
+    fn open_document_external(&mut self, chat_jid: &str, msg_id: &str) {
+        let canon = self.cache.canonical_chat_jid(chat_jid);
+        let msg_opt = self
+            .cache
+            .messages
+            .get(&canon)
+            .and_then(|list| list.iter().find(|m| m.id == msg_id))
+            .cloned();
+        let Some(msg) = msg_opt else {
+            return;
+        };
+        let Some(media) = msg.media.clone() else {
+            return;
+        };
+        if let Some(local) = media.local_path.as_ref().filter(|p| p.is_file()) {
+            open_file_in_os(local);
+            return;
+        }
+        if let Some(bytes) = self.lightbox_state.active_document_bytes(&canon, msg_id) {
+            let tmp_dir = std::env::temp_dir().join("cinder_doc_open");
+            if let Err(err) = std::fs::create_dir_all(&tmp_dir) {
+                self.toast_banner = Some((
+                    format!("Could not prepare temp preview file: {err}"),
+                    true,
+                    Instant::now(),
+                ));
+                return;
+            }
+            let clean_name = suggested_clean_media_filename(&media);
+            let dest = unique_save_destination(&tmp_dir, &clean_name);
+            match std::fs::write(&dest, bytes.as_slice()) {
+                Ok(()) => open_file_in_os(&dest),
+                Err(err) => {
+                    self.toast_banner = Some((
+                        format!("Could not open temp file: {err}"),
+                        true,
+                        Instant::now(),
+                    ));
+                }
+            }
+            return;
+        }
+        if media.can_download() {
+            let _ = self.cmd_tx.send(UiCommand::DownloadMedia {
+                chat_jid: canon,
+                msg_id: msg_id.to_string(),
+                sender_jid: msg.sender_jid,
+                from_me: msg.from_me,
+                media,
+                silent: false,
+            });
+            self.toast_banner = Some((
+                "Downloading document...".to_string(),
+                false,
+                Instant::now(),
+            ));
+        }
     }
 
     fn open_avatar_lightbox(
@@ -4283,6 +4537,9 @@ impl CinderApp {
                 auto_open_video,
             } => {
                 self.open_media_lightbox(chat_jid, msg_id, auto_open_video);
+            }
+            ProfileDrawerAction::OpenDocumentPreview { chat_jid, msg_id } => {
+                self.open_document_preview(ctx, chat_jid, msg_id);
             }
             ProfileDrawerAction::CopyPhoto { chat_jid, msg_id } => {
                 self.copy_photo_for_message(ctx, &chat_jid, &msg_id);
@@ -7059,6 +7316,7 @@ mod tests {
             duration_secs: None,
             video_note: false,
             gif_playback: false,
+            page_count: None,
             downloading: false,
         };
         assert_eq!(suggested_clean_media_filename(&att), "baz_qux_.jpg");

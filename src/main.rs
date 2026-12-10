@@ -5,6 +5,7 @@ mod audio;
 mod backend;
 mod cache;
 mod clipboard;
+mod doc_preview;
 mod links;
 mod model;
 mod notify;

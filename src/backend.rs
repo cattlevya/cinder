@@ -2285,6 +2285,7 @@ fn build_unavailable_view_once_attachment(media_type: Option<EncMediaType>) -> M
         duration_secs: None,
         video_note,
         gif_playback: false,
+        page_count: None,
         downloading: false,
     }
 }
@@ -2397,28 +2398,67 @@ async fn execute_ui_command(
         UiCommand::SendText {
             chat_jid,
             temp_id,
-            text,
+            mut text,
             reply_to,
-            mentioned_jids,
+            mut mentioned_jids,
             forwarding_score,
         } => {
             let Ok(jid) = chat_jid.parse::<Jid>() else {
                 emit_send_err(&evt_tx, &egui_ctx, chat_jid, temp_id, "Invalid chat JID".into());
                 return;
             };
-            let wa_msg =
-                build_text_or_reply_message(text, reply_to, mentioned_jids, forwarding_score);
+            let wants_tag_all = jid.is_group()
+                && (mentioned_jids
+                    .iter()
+                    .any(|j| j == crate::model::MENTION_ALL_SENTINEL)
+                    || crate::model::contains_mention_all_token(&text));
+            mentioned_jids.retain(|j| j != crate::model::MENTION_ALL_SENTINEL);
+            let mut expanded_text_for_sync = None;
+            if wants_tag_all {
+                let all_jids =
+                    resolve_group_mention_all_targets(&client, &jid, &evt_tx, &egui_ctx).await;
+                if !all_jids.is_empty() {
+                    text = crate::model::expand_mention_all_text(&text, &all_jids);
+                    expanded_text_for_sync = Some(text.clone());
+                    for member_jid in all_jids {
+                        if !mentioned_jids.contains(&member_jid) {
+                            mentioned_jids.push(member_jid);
+                        }
+                    }
+                }
+            }
+            let wa_msg = build_text_or_reply_message(
+                text,
+                reply_to,
+                mentioned_jids,
+                None,
+                forwarding_score,
+            );
             match send_message_with_retry(&client, jid, wa_msg).await {
-                Ok(real_id) => emit(
-                    &evt_tx,
-                    &egui_ctx,
-                    BackendEvent::MessageSendResult {
-                        chat_jid,
-                        temp_id,
-                        real_id: Some(real_id),
-                        error: None,
-                    },
-                ),
+                Ok(real_id) => {
+                    if let Some(synced_text) = expanded_text_for_sync {
+                        emit(
+                            &evt_tx,
+                            &egui_ctx,
+                            BackendEvent::MessageTextSynced {
+                                chat_jid: chat_jid.clone(),
+                                temp_id: temp_id.clone(),
+                                real_id: Some(real_id.clone()),
+                                text: synced_text,
+                            },
+                        );
+                    }
+                    emit(
+                        &evt_tx,
+                        &egui_ctx,
+                        BackendEvent::MessageSendResult {
+                            chat_jid,
+                            temp_id,
+                            real_id: Some(real_id),
+                            error: None,
+                        },
+                    );
+                }
                 Err(e) => emit_send_err(&evt_tx, &egui_ctx, chat_jid, temp_id, e),
             }
         }
@@ -2430,20 +2470,42 @@ async fn execute_ui_command(
             forwarding_score,
             view_once,
         } => {
-            let res =
-                send_file_inner(&client, &chat_jid, &path, &caption, forwarding_score, view_once)
-                    .await;
+            let res = send_file_inner(
+                &client,
+                &evt_tx,
+                &egui_ctx,
+                &chat_jid,
+                &path,
+                &caption,
+                forwarding_score,
+                view_once,
+            )
+            .await;
             match res {
-                Ok(real_id) => emit(
-                    &evt_tx,
-                    &egui_ctx,
-                    BackendEvent::MessageSendResult {
-                        chat_jid,
-                        temp_id,
-                        real_id: Some(real_id),
-                        error: None,
-                    },
-                ),
+                Ok((real_id, expanded_caption)) => {
+                    if let Some(synced_text) = expanded_caption {
+                        emit(
+                            &evt_tx,
+                            &egui_ctx,
+                            BackendEvent::MessageTextSynced {
+                                chat_jid: chat_jid.clone(),
+                                temp_id: temp_id.clone(),
+                                real_id: Some(real_id.clone()),
+                                text: synced_text,
+                            },
+                        );
+                    }
+                    emit(
+                        &evt_tx,
+                        &egui_ctx,
+                        BackendEvent::MessageSendResult {
+                            chat_jid,
+                            temp_id,
+                            real_id: Some(real_id),
+                            error: None,
+                        },
+                    );
+                }
                 Err(e) => emit_send_err(&evt_tx, &egui_ctx, chat_jid, temp_id, e),
             }
         }
@@ -2492,6 +2554,32 @@ async fn execute_ui_command(
                     msg_id,
                     result: res,
                     silent,
+                },
+            );
+        }
+        UiCommand::FetchDocumentPreview {
+            chat_jid,
+            msg_id,
+            sender_jid,
+            from_me,
+            media,
+        } => {
+            let target = MediaReuploadTarget {
+                chat_jid: &chat_jid,
+                msg_id: &msg_id,
+                sender_jid: &sender_jid,
+                from_me,
+            };
+            let res = download_media_bytes_inner(&client, &media, Some(target))
+                .await
+                .map(Arc::new);
+            emit(
+                &evt_tx,
+                &egui_ctx,
+                BackendEvent::DocumentPreviewReady {
+                    chat_jid,
+                    msg_id,
+                    result: res,
                 },
             );
         }
@@ -4339,6 +4427,7 @@ async fn execute_ui_command(
                                         duration_secs: None,
                                         video_note: false,
                                         gif_playback: false,
+                                        page_count: None,
                                         downloading: false,
                                     }),
                                     viewed: true,
@@ -5101,13 +5190,102 @@ async fn send_read_receipts_for_chat(
     Ok(())
 }
 
+async fn resolve_group_mention_all_targets(
+    client: &Client,
+    group_jid: &Jid,
+    evt_tx: &std::sync::mpsc::Sender<BackendEvent>,
+    egui_ctx: &Arc<Mutex<Option<egui::Context>>>,
+) -> Vec<String> {
+    let own_lid = client.lid().map(|j| j.to_non_ad());
+    let own_pn = client.pn().map(|j| j.to_non_ad());
+    let is_self = |j: &Jid| {
+        let non_ad = j.to_non_ad();
+        own_lid.as_ref() == Some(&non_ad) || own_pn.as_ref() == Some(&non_ad)
+    };
+
+    let mut seen = std::collections::HashSet::new();
+    let mut targets = Vec::new();
+    match client.groups().fetch_metadata(group_jid).await {
+        Ok(mut meta) => {
+            client.groups().resolve_participant_addresses(&mut meta).await;
+            let mut members = Vec::with_capacity(meta.participants.len());
+            for p in &meta.participants {
+                let p_jid = p.jid.to_non_ad_string();
+                let phone_jid = p
+                    .phone_number
+                    .as_ref()
+                    .map(|pn| pn.to_non_ad_string())
+                    .or_else(|| p.jid.is_pn().then(|| p.jid.to_non_ad_string()));
+                let is_superadmin = matches!(p.participant_type, ParticipantType::SuperAdmin);
+                let is_admin =
+                    is_superadmin || matches!(p.participant_type, ParticipantType::Admin);
+                members.push(GroupMember {
+                    jid: p_jid.clone(),
+                    phone_jid,
+                    is_admin,
+                    is_superadmin,
+                });
+
+                if is_self(&p.jid)
+                    || p.lid.as_ref().is_some_and(&is_self)
+                    || p.phone_number.as_ref().is_some_and(&is_self)
+                {
+                    continue;
+                }
+                if !p.jid.user.is_empty() && seen.insert(p_jid.clone()) {
+                    targets.push(p_jid);
+                }
+            }
+            emit(
+                evt_tx,
+                egui_ctx,
+                BackendEvent::ChatProfileLoaded {
+                    chat_jid: group_jid.to_non_ad_string(),
+                    result: Ok(ChatProfileUpdate {
+                        display_name: meta.subject,
+                        resolved_pn: None,
+                        about: None,
+                        blocked: None,
+                        group_desc: meta.description,
+                        group_created_at: meta.creation_time.map(|t| t as i64),
+                        group_locked: Some(meta.is_locked),
+                        group_announcement: Some(meta.is_announcement),
+                        participants: Some(members),
+                    }),
+                },
+            );
+            targets
+        }
+        Err(_) => {
+            if let Ok(info) = client.groups().routing_info(group_jid).await {
+                for p in &info.participants {
+                    let candidate = p.to_non_ad();
+                    if is_self(&candidate) || candidate.user.is_empty() {
+                        continue;
+                    }
+                    let s = candidate.to_string();
+                    if seen.insert(s.clone()) {
+                        targets.push(s);
+                    }
+                }
+            }
+            targets
+        }
+    }
+}
+
 fn build_text_or_reply_message(
     text: String,
     reply_to: Option<ReplyContext>,
     mentioned_jids: Vec<String>,
+    non_jid_mentions: Option<u32>,
     forwarding_score: u32,
 ) -> wa::Message {
-    if reply_to.is_none() && mentioned_jids.is_empty() && forwarding_score == 0 {
+    if reply_to.is_none()
+        && mentioned_jids.is_empty()
+        && non_jid_mentions.is_none()
+        && forwarding_score == 0
+    {
         return wa::Message::text(text);
     }
     let mut ctx = wa::ContextInfo::default();
@@ -5123,6 +5301,9 @@ fn build_text_or_reply_message(
     }
     if !mentioned_jids.is_empty() {
         ctx.mentioned_jid = mentioned_jids;
+    }
+    if let Some(flag) = non_jid_mentions {
+        ctx.non_jid_mentions = Some(flag);
     }
     if forwarding_score > 0 {
         ctx.is_forwarded = Some(true);
@@ -5686,14 +5867,17 @@ fn wrap_outgoing_view_once(inner: wa::Message, is_voice_note: bool) -> wa::Messa
     outer
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_file_inner(
     client: &Client,
+    evt_tx: &std::sync::mpsc::Sender<BackendEvent>,
+    egui_ctx: &Arc<Mutex<Option<egui::Context>>>,
     chat_jid: &str,
     path: &Path,
     caption: &str,
     forwarding_score: u32,
     view_once: bool,
-) -> Result<String, String> {
+) -> Result<(String, Option<String>), String> {
     let jid: Jid = chat_jid
         .parse()
         .map_err(|e| format!("Invalid JID: {e}"))?;
@@ -5734,22 +5918,40 @@ async fn send_file_inner(
         "wav" => "audio/wav",
         "aac" => "audio/aac",
         "pdf" => "application/pdf",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "csv" => "text/csv",
+        "json" => "application/json",
+        "md" => "text/markdown",
+        "rtf" => "application/rtf",
         "txt" => "text/plain",
         "zip" => "application/zip",
         _ => "application/octet-stream",
     }
     .to_string();
 
-    let (upload_bytes, effective_mime, img_width, img_height, img_thumb) = if is_image {
+    let (upload_bytes, effective_mime, img_width, img_height, img_thumb, pdf_meta) = if is_image {
         let ext_owned = ext.clone();
         let fallback_mime = mime.clone();
         tokio::task::spawn_blocking(move || {
-            prepare_outgoing_image(bytes, &ext_owned, &fallback_mime)
+            let (b, m, w, h, t) = prepare_outgoing_image(bytes, &ext_owned, &fallback_mime)?;
+            Ok::<_, String>((b, m, w, h, t, None))
         })
         .await
         .map_err(|e| format!("Image prepare task failed: {e}"))?
+    } else if !is_video && !is_audio && ext == "pdf" {
+        tokio::task::spawn_blocking(move || {
+            let meta = crate::doc_preview::extract_pdf_page_count_and_thumbnail(&bytes, 360);
+            Ok::<_, String>((bytes, mime, None, None, Vec::new(), meta))
+        })
+        .await
+        .map_err(|e| format!("PDF prepare task failed: {e}"))?
     } else {
-        Ok((bytes, mime, None, None, Vec::new()))
+        Ok((bytes, mime, None, None, Vec::new(), None))
     }?;
 
     let media_type = if is_image {
@@ -5765,6 +5967,25 @@ async fn send_file_inner(
         .upload(upload_bytes, media_type, UploadOptions::default())
         .await
         .map_err(|e| format!("Upload failed: {e}"))?;
+
+    let mut caption_owned = caption.trim().to_string();
+    let mut expanded_caption = None;
+    let caption_mentions =
+        if jid.is_group() && !caption_owned.is_empty() && crate::model::contains_mention_all_token(&caption_owned) {
+            let all_jids = resolve_group_mention_all_targets(client, &jid, evt_tx, egui_ctx).await;
+            if !all_jids.is_empty() {
+                caption_owned = crate::model::expand_mention_all_text(&caption_owned, &all_jids);
+                expanded_caption = Some(caption_owned.clone());
+            }
+            all_jids
+        } else {
+            Vec::new()
+        };
+    let media_context = build_media_context_info(
+        forwarding_score,
+        caption_mentions,
+        None,
+    );
 
     let mut msg = wa::Message::default();
     if is_image {
@@ -5786,13 +6007,13 @@ async fn send_file_inner(
         if !img_thumb.is_empty() && !effective_vo {
             img.jpeg_thumbnail = Some(img_thumb);
         }
-        if !caption.trim().is_empty() {
-            img.caption = Some(caption.trim().to_string());
+        if !caption_owned.is_empty() {
+            img.caption = Some(caption_owned.clone());
         }
         if effective_vo {
             img.view_once = Some(true);
         }
-        img.context_info = forwarded_context_info(forwarding_score);
+        img.context_info = media_context;
         msg.image_message = MessageField::some(img);
     } else if is_video {
         let mut vid = wa::message::VideoMessage::default();
@@ -5804,13 +6025,13 @@ async fn send_file_inner(
         vid.file_length = Some(uploaded.file_length);
         vid.media_key_timestamp = Some(uploaded.media_key_timestamp);
         vid.mimetype = Some(effective_mime);
-        if !caption.trim().is_empty() {
-            vid.caption = Some(caption.trim().to_string());
+        if !caption_owned.is_empty() {
+            vid.caption = Some(caption_owned.clone());
         }
         if effective_vo {
             vid.view_once = Some(true);
         }
-        vid.context_info = forwarded_context_info(forwarding_score);
+        vid.context_info = media_context;
         msg.video_message = MessageField::some(vid);
     } else if is_audio {
         let mut aud = wa::message::AudioMessage::default();
@@ -5835,10 +6056,16 @@ async fn send_file_inner(
         doc.media_key_timestamp = Some(uploaded.media_key_timestamp);
         doc.mimetype = Some(effective_mime);
         doc.file_name = Some(filename);
-        if !caption.trim().is_empty() {
-            doc.caption = Some(caption.trim().to_string());
+        if !caption_owned.is_empty() {
+            doc.caption = Some(caption_owned);
         }
-        doc.context_info = forwarded_context_info(forwarding_score);
+        if let Some((thumb_jpg, tw, th, pages)) = pdf_meta {
+            doc.page_count = Some(pages);
+            doc.jpeg_thumbnail = Some(thumb_jpg);
+            doc.thumbnail_width = Some(tw);
+            doc.thumbnail_height = Some(th);
+        }
+        doc.context_info = media_context;
         msg.document_message = MessageField::some(doc);
     }
 
@@ -5846,9 +6073,10 @@ async fn send_file_inner(
         msg = wrap_outgoing_view_once(msg, false);
     }
 
-    send_message_with_retry(client, jid, msg)
+    let real_id = send_message_with_retry(client, jid, msg)
         .await
-        .map_err(|e| format!("Send failed: {e}"))
+        .map_err(|e| format!("Send failed: {e}"))?;
+    Ok((real_id, expanded_caption))
 }
 
 fn is_retryable_send_error_str(msg: &str) -> bool {
@@ -6872,12 +7100,28 @@ fn extract_forwarding_score(ctx: Option<&wa::ContextInfo>) -> u32 {
 }
 
 fn forwarded_context_info(forwarding_score: u32) -> MessageField<wa::ContextInfo> {
-    if forwarding_score == 0 {
+    build_media_context_info(forwarding_score, Vec::new(), None)
+}
+
+fn build_media_context_info(
+    forwarding_score: u32,
+    mentioned_jids: Vec<String>,
+    non_jid_mentions: Option<u32>,
+) -> MessageField<wa::ContextInfo> {
+    if forwarding_score == 0 && mentioned_jids.is_empty() && non_jid_mentions.is_none() {
         return MessageField::none();
     }
     let mut ctx = wa::ContextInfo::default();
-    ctx.is_forwarded = Some(true);
-    ctx.forwarding_score = Some(forwarding_score);
+    if forwarding_score > 0 {
+        ctx.is_forwarded = Some(true);
+        ctx.forwarding_score = Some(forwarding_score);
+    }
+    if !mentioned_jids.is_empty() {
+        ctx.mentioned_jid = mentioned_jids;
+    }
+    if let Some(flag) = non_jid_mentions {
+        ctx.non_jid_mentions = Some(flag);
+    }
     MessageField::some(ctx)
 }
 
@@ -6923,6 +7167,11 @@ fn extract_proto_thumbnail(msg: &wa::Message) -> Option<&[u8]> {
             base.ptv_message
                 .as_option()
                 .and_then(|v| v.jpeg_thumbnail.as_deref())
+        })
+        .or_else(|| {
+            base.document_message
+                .as_option()
+                .and_then(|d| d.jpeg_thumbnail.as_deref())
         })
         .filter(|b| !b.is_empty())
 }
@@ -7039,6 +7288,7 @@ fn extract_proto_content(
                 duration_secs: None,
                 video_note: false,
                 gif_playback: false,
+                page_count: None,
                 downloading: false,
             }),
             quoted,
@@ -7056,6 +7306,9 @@ fn extract_proto_content(
             .clone()
             .or_else(|| doc.title.clone())
             .unwrap_or_else(|| "document.bin".to_string());
+        let (tw, th) = probe_thumbnail_dimensions(doc.jpeg_thumbnail.as_deref());
+        let t_width = doc.thumbnail_width.filter(|&v| v > 0).or(tw);
+        let t_height = doc.thumbnail_height.filter(|&v| v > 0).or(th);
         return (
             text,
             Some(MediaAttachment {
@@ -7068,8 +7321,8 @@ fn extract_proto_content(
                 caption,
                 local_path: None,
                 thumbnail_path: None,
-                width: None,
-                height: None,
+                width: t_width,
+                height: t_height,
                 direct_path: doc.direct_path.clone(),
                 media_key: doc.media_key.clone(),
                 file_sha256: doc.file_sha256.clone(),
@@ -7081,6 +7334,7 @@ fn extract_proto_content(
                 duration_secs: None,
                 video_note: false,
                 gif_playback: false,
+                page_count: doc.page_count.filter(|&p| p > 0),
                 downloading: false,
             }),
             quoted,
@@ -7130,6 +7384,7 @@ fn extract_proto_content(
                 duration_secs: vid.seconds.filter(|&s| s > 0),
                 video_note: is_ptv,
                 gif_playback: vid.gif_playback.unwrap_or(false),
+                page_count: None,
                 downloading: false,
             }),
             quoted,
@@ -7170,6 +7425,7 @@ fn extract_proto_content(
                 duration_secs: aud.seconds.filter(|&s| s > 0),
                 video_note: false,
                 gif_playback: false,
+                page_count: None,
                 downloading: false,
             }),
             quoted,
@@ -7205,6 +7461,7 @@ fn extract_proto_content(
                 duration_secs: None,
                 video_note: false,
                 gif_playback: false,
+                page_count: None,
                 downloading: false,
             }),
             quoted,
@@ -7601,6 +7858,7 @@ mod tests {
             "Halo @6281234567890".to_string(),
             None,
             vec!["6281234567890@s.whatsapp.net".to_string()],
+            None,
             0,
         );
         let ext = m.extended_text_message.as_option().expect("ExtendedTextMessage expected");
@@ -7609,6 +7867,39 @@ mod tests {
             ext.context_info.as_option().unwrap().mentioned_jid,
             vec!["6281234567890@s.whatsapp.net".to_string()]
         );
+        assert_eq!(ext.context_info.as_option().unwrap().non_jid_mentions, None);
+
+        let member_targets = vec![
+            "6281110001@s.whatsapp.net".to_string(),
+            "6281110002@s.whatsapp.net".to_string(),
+        ];
+        let expanded = crate::model::expand_mention_all_text("Rapat sekarang @all", &member_targets);
+        let all_msg = build_text_or_reply_message(
+            expanded,
+            None,
+            member_targets,
+            None,
+            0,
+        );
+        let all_ext = all_msg
+            .extended_text_message
+            .as_option()
+            .expect("ExtendedTextMessage expected");
+        assert_eq!(all_ext.text.as_deref(), Some("Rapat sekarang @6281110001 @6281110002"));
+        let all_ctx = all_ext.context_info.as_option().unwrap();
+        assert_eq!(all_ctx.mentioned_jid.len(), 2);
+        assert_eq!(all_ctx.non_jid_mentions, None);
+
+        let media_ctx = build_media_context_info(
+            2,
+            vec!["6281110001@s.whatsapp.net".to_string()],
+            None,
+        );
+        let mc = media_ctx.as_option().unwrap();
+        assert_eq!(mc.forwarding_score, Some(2));
+        assert_eq!(mc.is_forwarded, Some(true));
+        assert_eq!(mc.mentioned_jid, vec!["6281110001@s.whatsapp.net".to_string()]);
+        assert_eq!(mc.non_jid_mentions, None);
 
         let dm: Jid = "62811111@s.whatsapp.net".parse().unwrap();
         let dm_range = build_sync_message_range(
@@ -7833,7 +8124,7 @@ mod tests {
         let (_, _, _, _, score_plain) = extract_proto_content(&plain);
         assert_eq!(score_plain, 0);
 
-        let outbound = build_text_or_reply_message("hi".to_string(), None, vec![], 2);
+        let outbound = build_text_or_reply_message("hi".to_string(), None, vec![], None, 2);
         let out_ext = outbound
             .extended_text_message
             .as_option()
@@ -7923,7 +8214,7 @@ mod tests {
             remote_chat_jid: Some("120363400000000099@g.us".to_string()),
             remote_chat_name: Some("Panitia".to_string()),
         };
-        let msg = build_text_or_reply_message("Jam 7 malam ya".to_string(), Some(reply), vec![], 0);
+        let msg = build_text_or_reply_message("Jam 7 malam ya".to_string(), Some(reply), vec![], None, 0);
         let ext = msg
             .extended_text_message
             .as_option()

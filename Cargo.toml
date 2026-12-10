@@ -1,6 +1,6 @@
 [package]
 name = "cinder"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 description = "Cinder - Lightweight pure-native Rust WhatsApp Desktop client built with egui and whatsapp-rust"
 
@@ -27,8 +27,13 @@ sha2 = "0.11"
 url = "2.5"
 chrono = { version = "0.4", features = ["serde"] }
 anyhow = "1"
+flate2 = "1"
+roxmltree = "0.21"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Data_Pdf", "Foundation", "Storage_Streams", "UI", "Win32_System_WinRT"] }
 
 [profile.release]
 opt-level = "s"

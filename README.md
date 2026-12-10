@@ -7,7 +7,7 @@
 <p align="center">
   A native Windows desktop client for WhatsApp written in Rust with <code>egui</code> / <code>eframe</code> and <code>whatsapp-rust</code>.
   <br />
-  Renders directly via OpenGL into a single <code>25.50 MB</code> binary without Electron, Chromium, or WebView2.
+  Renders directly via OpenGL into a single <code>25.86 MB</code> binary without Electron, Chromium, or WebView2.
 </p>
 
 <p align="center">

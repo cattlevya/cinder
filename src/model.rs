@@ -207,6 +207,8 @@ pub struct MediaAttachment {
     pub video_note: bool,
     #[serde(default)]
     pub gif_playback: bool,
+    #[serde(default)]
+    pub page_count: Option<u32>,
     #[serde(skip)]
     pub downloading: bool,
 }
@@ -854,6 +856,13 @@ pub enum UiCommand {
         media: MediaAttachment,
         silent: bool,
     },
+    FetchDocumentPreview {
+        chat_jid: String,
+        msg_id: String,
+        sender_jid: String,
+        from_me: bool,
+        media: MediaAttachment,
+    },
     DownloadSticker {
         sticker: SavedSticker,
     },
@@ -1327,11 +1336,22 @@ pub enum BackendEvent {
         real_id: Option<String>,
         error: Option<String>,
     },
+    MessageTextSynced {
+        chat_jid: String,
+        temp_id: String,
+        real_id: Option<String>,
+        text: String,
+    },
     MediaDownloaded {
         chat_jid: String,
         msg_id: String,
         result: Result<PathBuf, String>,
         silent: bool,
+    },
+    DocumentPreviewReady {
+        chat_jid: String,
+        msg_id: String,
+        result: Result<Arc<Vec<u8>>, String>,
     },
     PushNameUpdated {
         jid: String,
@@ -1384,6 +1404,138 @@ pub enum BackendEvent {
     SessionReset,
     ToastError(String),
     ToastInfo(String),
+}
+
+pub const MENTION_ALL_SENTINEL: &str = "@all";
+
+pub fn is_mention_all_token(token: &str) -> bool {
+    let trimmed = token.trim();
+    trimmed.eq_ignore_ascii_case("@all")
+        || trimmed.eq_ignore_ascii_case("@semua")
+        || trimmed.eq_ignore_ascii_case("@everyone")
+}
+
+pub fn contains_mention_all_token(text: &str) -> bool {
+    let mut prev_char: Option<char> = None;
+    for (idx, ch) in text.char_indices() {
+        if ch == '@'
+            && prev_char.is_none_or(|c| c.is_whitespace() || matches!(c, '(' | '[' | '{' | '*' | '_' | '~'))
+        {
+            let rest = &text[idx + 1..];
+            for kw in ["everyone", "semua", "all"] {
+                if rest.len() >= kw.len()
+                    && rest.is_char_boundary(kw.len())
+                    && rest[..kw.len()].eq_ignore_ascii_case(kw)
+                {
+                    let after = &rest[kw.len()..];
+                    let valid_end = match after.chars().next() {
+                        None => true,
+                        Some('.') => !after[1..].chars().next().is_some_and(|c| c.is_alphanumeric()),
+                        Some(nc) => !nc.is_alphanumeric() && !matches!(nc, '_' | '-'),
+                    };
+                    if valid_end {
+                        return true;
+                    }
+                }
+            }
+        }
+        prev_char = Some(ch);
+    }
+    false
+}
+
+/// Expands `@all` / `@semua` / `@everyone` tokens into explicit `@<user>` mentions for all group members.
+pub fn expand_mention_all_text(text: &str, member_jids: &[String]) -> String {
+    let mut tags = Vec::new();
+    let mut seen_users = std::collections::HashSet::new();
+    for jid in member_jids {
+        let user = jid
+            .split('@')
+            .next()
+            .unwrap_or("")
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .trim();
+        if !user.is_empty() && seen_users.insert(user.to_string()) {
+            tags.push(format!("@{user}"));
+        }
+    }
+    if tags.is_empty() {
+        return text.to_string();
+    }
+    let tag_block = tags.join(" ");
+
+    let mut token_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut prev_char: Option<char> = None;
+    let mut scan_pos = 0usize;
+    while scan_pos < text.len() {
+        let rest = &text[scan_pos..];
+        let ch = rest.chars().next().unwrap_or('\0');
+        let mut matched_len = None;
+        if ch == '@'
+            && prev_char.is_none_or(|c| c.is_whitespace() || matches!(c, '(' | '[' | '{' | '*' | '_' | '~'))
+        {
+            let after_at = &rest[1..];
+            for kw in ["everyone", "semua", "all"] {
+                if after_at.len() >= kw.len()
+                    && after_at.is_char_boundary(kw.len())
+                    && after_at[..kw.len()].eq_ignore_ascii_case(kw)
+                {
+                    let after_kw = &after_at[kw.len()..];
+                    let valid_end = match after_kw.chars().next() {
+                        None => true,
+                        Some('.') => !after_kw[1..].chars().next().is_some_and(|c| c.is_alphanumeric()),
+                        Some(nc) => !nc.is_alphanumeric() && !matches!(nc, '_' | '-'),
+                    };
+                    if valid_end {
+                        matched_len = Some(1 + kw.len());
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(len) = matched_len {
+            let start = scan_pos;
+            let end = scan_pos + len;
+            token_ranges.push((start, end));
+            prev_char = text[start..end].chars().next_back();
+            scan_pos = end;
+        } else {
+            prev_char = Some(ch);
+            scan_pos += ch.len_utf8();
+        }
+    }
+
+    if token_ranges.is_empty() {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return tag_block;
+        }
+        return format!("{trimmed}\n{tag_block}");
+    }
+
+    let mut out = String::with_capacity(text.len() + tag_block.len());
+    let mut cursor = 0usize;
+    for (idx, (start, end)) in token_ranges.into_iter().enumerate() {
+        if idx == 0 {
+            out.push_str(&text[cursor..start]);
+            out.push_str(&tag_block);
+            cursor = end;
+        } else {
+            let between = &text[cursor..start];
+            let prev_space = between.ends_with(' ');
+            let next_space = text[end..].starts_with(' ');
+            if prev_space && next_space {
+                out.push_str(&between[..between.len() - 1]);
+            } else {
+                out.push_str(between);
+            }
+            cursor = end;
+        }
+    }
+    out.push_str(&text[cursor..]);
+    out
 }
 
 /// Returns true only when a message has visible content (text, media, or deleted notice).
@@ -1956,5 +2108,56 @@ mod vcard_tests {
             reparsed.wa_jid.as_deref(),
             Some("6281234567890@s.whatsapp.net")
         );
+    }
+
+    #[test]
+    fn mention_all_token_detection_handles_boundaries_and_rejects_emails() {
+        assert!(is_mention_all_token("@all"));
+        assert!(is_mention_all_token("@SEMUA"));
+        assert!(is_mention_all_token(" @Everyone "));
+        assert!(!is_mention_all_token("@alice"));
+
+        assert!(contains_mention_all_token("@all"));
+        assert!(contains_mention_all_token("Halo @semua, kumpul yuk"));
+        assert!(contains_mention_all_token("Meeting now (@everyone)!"));
+        assert!(contains_mention_all_token("Tolong cek ya @all."));
+        assert!(contains_mention_all_token("*@ALL* penting"));
+
+        assert!(!contains_mention_all_token("info@all.com"));
+        assert!(!contains_mention_all_token("Check @all.com domain"));
+        assert!(!contains_mention_all_token("@allocate memory"));
+        assert!(!contains_mention_all_token("@all_members"));
+        assert!(!contains_mention_all_token("@semuanya"));
+    }
+
+    #[test]
+    fn expand_mention_all_text_replaces_tokens_and_preserves_non_tokens() {
+        let members = vec![
+            "6281110001@s.whatsapp.net".to_string(),
+            "6281110002:1@s.whatsapp.net".to_string(),
+            "6281110001@s.whatsapp.net".to_string(),
+        ];
+
+        assert_eq!(
+            expand_mention_all_text("@all", &members),
+            "@6281110001 @6281110002"
+        );
+        assert_eq!(
+            expand_mention_all_text("Halo @semua rapat jam 8", &members),
+            "Halo @6281110001 @6281110002 rapat jam 8"
+        );
+        assert_eq!(
+            expand_mention_all_text("Cek ya (@everyone)!", &members),
+            "Cek ya (@6281110001 @6281110002)!"
+        );
+        assert_eq!(
+            expand_mention_all_text("@all halo @all ya", &members),
+            "@6281110001 @6281110002 halo ya"
+        );
+        assert_eq!(
+            expand_mention_all_text("info@all.com @allocate", &members),
+            "info@all.com @allocate\n@6281110001 @6281110002"
+        );
+        assert_eq!(expand_mention_all_text("Halo @all", &[]), "Halo @all");
     }
 }
